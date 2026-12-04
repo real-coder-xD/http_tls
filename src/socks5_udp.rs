@@ -152,12 +152,12 @@ impl Socks5UdpSocket {
 
     async fn connect_inner(proxy_url: &str, local_address: Option<IpAddr>) -> io::Result<Self> {
         let cfg = parse_socks5_proxy(proxy_url)?;
-        let target = format!("{}:{}", cfg.host, cfg.port);
-        let mut addrs: Vec<SocketAddr> = lookup_host(&target).await?.collect();
+        // Pass `(host, port)` tuple so IPv6 literals like `::1` resolve without bracket formatting bugs.
+        let mut addrs: Vec<SocketAddr> = lookup_host((cfg.host.as_str(), cfg.port)).await?.collect();
         if addrs.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::AddrNotAvailable,
-                format!("No addresses resolved for SOCKS5 proxy '{target}'"),
+                format!("No addresses resolved for SOCKS5 proxy '{}:{}'", cfg.host, cfg.port),
             ));
         }
         // Prefer IPv4 if available to match standard loopback/proxy listeners
@@ -227,7 +227,7 @@ impl Socks5UdpSocket {
 
                 let mut auth_reply = [0u8; 2];
                 tcp.read_exact(&mut auth_reply).await?;
-                if auth_reply[1] != 0x00 {
+                if auth_reply[0] != 0x01 || auth_reply[1] != 0x00 {
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
                         "SOCKS5 username/password authentication failed",

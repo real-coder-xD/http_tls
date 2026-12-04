@@ -52,38 +52,103 @@ pub(crate) struct H3RequestSpec {
     pub(crate) quic_options: Option<QuicOptions>,
 }
 
-pub(crate) fn decompress_h3_body(raw: Vec<u8>, content_encoding: Option<&str>) -> Vec<u8> {
-    let enc = match content_encoding {
-        Some(s) => s.trim().to_ascii_lowercase(),
-        None => return raw,
+const MAX_DECOMPRESS_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Fast non-cryptographic FNV-1a 64-bit hash for cache/pool keys.
+pub(crate) fn hash_opt_bytes(data: Option<&[u8]>) -> u64 {
+    let Some(bytes) = data else {
+        return 0;
     };
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+/// Merge RFC 6265 jar cookies with caller `Cookie` header values, deduplicating by cookie name
+/// (caller overrides jar on duplicate names while preserving order).
+pub(crate) fn merge_cookie_header_values(jar_hdr: &str, caller_hdr: &str) -> String {
+    if caller_hdr.trim().is_empty() {
+        return jar_hdr.to_string();
+    }
+    if jar_hdr.trim().is_empty() {
+        return caller_hdr.trim().to_string();
+    }
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for raw in jar_hdr.split(';').chain(caller_hdr.split(';')) {
+        let item = raw.trim();
+        if item.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = item.split_once('=') {
+            let name = k.trim();
+            if name.is_empty() {
+                continue;
+            }
+            let entry = (name.to_string(), v.trim().to_string());
+            if let Some(pos) = pairs.iter().position(|(pk, _)| pk == name) {
+                pairs[pos] = entry;
+            } else {
+                pairs.push(entry);
+            }
+        }
+    }
+    pairs
+        .into_iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn decompress_single_encoding(raw: Vec<u8>, enc: &str) -> Vec<u8> {
     if enc == "gzip" || enc == "x-gzip" {
-        let mut dec = flate2::read::GzDecoder::new(&raw[..]);
+        let mut dec = flate2::read::MultiGzDecoder::new(&raw[..]).take(MAX_DECOMPRESS_BYTES);
         let mut out = Vec::new();
         if dec.read_to_end(&mut out).is_ok() {
             return out;
         }
     } else if enc == "deflate" {
-        let mut dec = flate2::read::ZlibDecoder::new(&raw[..]);
+        let mut dec = flate2::read::ZlibDecoder::new(&raw[..]).take(MAX_DECOMPRESS_BYTES);
         let mut out = Vec::new();
         if dec.read_to_end(&mut out).is_ok() {
             return out;
         }
-        let mut raw_dec = flate2::read::DeflateDecoder::new(&raw[..]);
+        let mut raw_dec = flate2::read::DeflateDecoder::new(&raw[..]).take(MAX_DECOMPRESS_BYTES);
         out.clear();
         if raw_dec.read_to_end(&mut out).is_ok() {
             return out;
         }
     } else if enc == "br" {
-        let mut dec = brotli::Decompressor::new(&raw[..], 4096);
+        let mut dec = brotli::Decompressor::new(&raw[..], 4096).take(MAX_DECOMPRESS_BYTES);
         let mut out = Vec::new();
         if dec.read_to_end(&mut out).is_ok() {
             return out;
         }
     } else if enc == "zstd" {
-        if let Ok(out) = zstd::stream::decode_all(&raw[..]) {
-            return out;
+        if let Ok(decoder) = zstd::stream::read::Decoder::new(&raw[..]) {
+            let mut dec = decoder.take(MAX_DECOMPRESS_BYTES);
+            let mut out = Vec::new();
+            if dec.read_to_end(&mut out).is_ok() {
+                return out;
+            }
         }
+    }
+    raw
+}
+
+pub(crate) fn decompress_h3_body(mut raw: Vec<u8>, content_encoding: Option<&str>) -> Vec<u8> {
+    let Some(header) = content_encoding else {
+        return raw;
+    };
+    // RFC 9110 §8.4: stacked encodings (e.g. "gzip, br") are decoded in reverse order.
+    for token in header.rsplit(',') {
+        let enc = token.trim().to_ascii_lowercase();
+        if enc.is_empty() || enc == "identity" {
+            continue;
+        }
+        raw = decompress_single_encoding(raw, &enc);
     }
     raw
 }
@@ -219,24 +284,43 @@ async fn resolve_h3_target(
             }
         }
     }
-    if let Ok(ip) = IpAddr::from_str(host.trim_matches(|c| c == '[' || c == ']')) {
+    let clean = host.trim_matches(|c| c == '[' || c == ']');
+    if let Ok(ip) = IpAddr::from_str(clean) {
+        if let Some(want_v6) = prefer_ipv6 {
+            if ip.is_ipv6() != want_v6 {
+                return Err(CoreError::runtime(format!(
+                    "[connect] local_address family mismatch for target '{clean}'"
+                )));
+            }
+        }
         return Ok(SocketAddr::new(ip, port));
     }
     if let Some(doh) = doh_resolver {
-        return doh
-            .resolve_socket_addr(host, port, prefer_ipv6)
+        let sa = doh
+            .resolve_socket_addr(clean, port, prefer_ipv6)
             .await
-            .map_err(|e| CoreError::runtime(format!("[connect] DoH DNS lookup failed: {e}")));
+            .map_err(|e| CoreError::runtime(format!("[connect] DoH DNS lookup failed: {e}")))?;
+        if let Some(want_v6) = prefer_ipv6 {
+            if sa.is_ipv6() != want_v6 {
+                return Err(CoreError::runtime(format!(
+                    "[connect] local_address family mismatch: resolved {sa} for '{clean}'"
+                )));
+            }
+        }
+        return Ok(sa);
     }
-    let lookup_target = format!("{host}:{port}");
-    let addrs: Vec<SocketAddr> = lookup_host(&lookup_target)
+    let addrs: Vec<SocketAddr> = lookup_host((clean, port))
         .await
-        .map_err(|e| CoreError::runtime(format!("[connect] DNS lookup failed for '{lookup_target}': {e}")))?
+        .map_err(|e| CoreError::runtime(format!("[connect] DNS lookup failed for '{clean}:{port}': {e}")))?
         .collect();
     if let Some(want_v6) = prefer_ipv6 {
         if let Some(&matched) = addrs.iter().find(|a| a.is_ipv6() == want_v6) {
             return Ok(matched);
         }
+        return Err(CoreError::runtime(format!(
+            "[connect] No matching {} address resolved for '{clean}:{port}'",
+            if want_v6 { "IPv6" } else { "IPv4" }
+        )));
     }
     // Prefer IPv4 first when local_address is unspecified to avoid dual-stack UDP routing blackholes
     if let Some(&v4) = addrs.iter().find(|a| a.is_ipv4()) {
@@ -245,7 +329,7 @@ async fn resolve_h3_target(
     addrs
         .into_iter()
         .next()
-        .ok_or_else(|| CoreError::runtime(format!("[connect] No addresses resolved for '{lookup_target}'")))
+        .ok_or_else(|| CoreError::runtime(format!("[connect] No addresses resolved for '{clean}:{port}'")))
 }
 
 #[derive(Clone, Hash, PartialEq, Eq)]
@@ -254,9 +338,14 @@ pub(crate) struct H3PoolKey {
     port: u16,
     verify: bool,
     local_address: Option<IpAddr>,
-    ca_hash: Option<Vec<u8>>,
+    ca_hash: u64,
+    identity_hash: u64,
+    preset: String,
+    quic_options: Option<QuicOptions>,
     proxy: Option<String>,
     ech: bool,
+    ech_config_hash: u64,
+    resolve_override: Option<SocketAddr>,
 }
 
 pub(crate) struct PooledH3Conn {
@@ -265,14 +354,21 @@ pub(crate) struct PooledH3Conn {
     send_request: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
     driver_handle: tokio::task::JoinHandle<()>,
     remote_addr: Option<String>,
-    peer_certificate: Option<Vec<u8>>,
     ech_accepted: bool,
     tls_resumed: bool,
+    last_used: Instant,
 }
 
 impl PooledH3Conn {
     fn is_alive(&self) -> bool {
         self.conn.close_reason().is_none() && !self.driver_handle.is_finished()
+    }
+
+    fn peer_cert_der(&self) -> Option<Vec<u8>> {
+        self.conn
+            .peer_identity()
+            .and_then(|any| any.downcast::<Vec<Vec<u8>>>().ok())
+            .and_then(|certs| certs.into_iter().next())
     }
 
     fn close(&self) {
@@ -319,6 +415,7 @@ async fn acquire_h3_conn(
     doh_client: Option<&Client>,
 ) -> CoreResult<(
     H3PoolKey,
+    usize,
     h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
     Option<String>,
     Option<Vec<u8>>,
@@ -326,25 +423,52 @@ async fn acquire_h3_conn(
     bool,
     bool,
 )> {
+    let clean_sni = host.trim_matches(|c| c == '[' || c == ']');
+    let ca_hash = hash_opt_bytes(spec.ca_bundle.as_deref());
+    let identity_hash = spec
+        .identity_pair
+        .as_ref()
+        .map(|(c, k)| hash_opt_bytes(Some(c)) ^ hash_opt_bytes(Some(k)).rotate_left(17))
+        .unwrap_or(0);
+    let ech_config_hash = hash_opt_bytes(spec.ech_config_list.as_deref());
+    let resolve_override = spec.resolve_entries.iter().find_map(|(dom, addrs)| {
+        if dom.eq_ignore_ascii_case(clean_sni) || dom.eq_ignore_ascii_case(host) {
+            addrs.first().copied()
+        } else {
+            None
+        }
+    });
     let key = H3PoolKey {
-        host: host.to_ascii_lowercase(),
+        host: clean_sni.to_ascii_lowercase(),
         port,
         verify: spec.verify,
         local_address: spec.local_address,
-        ca_hash: spec.ca_bundle.clone(),
+        ca_hash,
+        identity_hash,
+        preset: spec.preset.trim().to_ascii_lowercase(),
+        quic_options: spec.quic_options.clone(),
         proxy: spec.proxy.clone(),
         ech: spec.ech || spec.ech_config_list.is_some(),
+        ech_config_hash,
+        resolve_override,
     };
 
     let dial_lock = {
         let mut pool = h3_pool.lock().await;
-        if let Some(entry) = pool.conns.get(&key) {
+        if let Some(entry) = pool.conns.get_mut(&key) {
             if entry.is_alive() {
+                entry.last_used = Instant::now();
+                let peer_cert = if spec.tls_info {
+                    entry.peer_cert_der()
+                } else {
+                    None
+                };
                 return Ok((
                     key,
+                    entry.conn.stable_id(),
                     entry.send_request.clone(),
                     entry.remote_addr.clone(),
-                    entry.peer_certificate.clone(),
+                    peer_cert,
                     entry.ech_accepted,
                     entry.tls_resumed,
                     true,
@@ -369,13 +493,20 @@ async fn acquire_h3_conn(
     let _dial_guard = dial_lock.lock().await;
     {
         let mut pool = h3_pool.lock().await;
-        if let Some(entry) = pool.conns.get(&key) {
+        if let Some(entry) = pool.conns.get_mut(&key) {
             if entry.is_alive() {
+                entry.last_used = Instant::now();
+                let peer_cert = if spec.tls_info {
+                    entry.peer_cert_der()
+                } else {
+                    None
+                };
                 return Ok((
                     key,
+                    entry.conn.stable_id(),
                     entry.send_request.clone(),
                     entry.remote_addr.clone(),
-                    entry.peer_certificate.clone(),
+                    peer_cert,
                     entry.ech_accepted,
                     entry.tls_resumed,
                     true,
@@ -388,13 +519,18 @@ async fn acquire_h3_conn(
     }
 
     let prefer_v6 = spec.local_address.map(|ip| ip.is_ipv6());
-    let remote_sa = resolve_h3_target(host, port, &spec.resolve_entries, doh_resolver, prefer_v6).await?;
+    let remote_sa = tokio::time::timeout(
+        spec.connect_timeout,
+        resolve_h3_target(clean_sni, port, &spec.resolve_entries, doh_resolver, prefer_v6),
+    )
+    .await
+    .map_err(|_| CoreError::runtime("[connect_timeout] HTTP/3 DNS lookup timed out"))??;
 
     let mut active_ech: Option<Vec<u8>> = if let Some(ref explicit) = spec.ech_config_list {
         Some(explicit.clone())
     } else if spec.ech {
         if let Some(dc) = doh_client {
-            fetch_ech_config_list(host, &spec.ech_doh_url, ech_cache, dc, spec.connect_timeout).await
+            fetch_ech_config_list(clean_sni, &spec.ech_doh_url, ech_cache, dc, spec.connect_timeout).await
         } else {
             None
         }
@@ -402,13 +538,20 @@ async fn acquire_h3_conn(
         None
     };
 
-    let clean_sni = host.trim_matches(|c| c == '[' || c == ']');
+    let lower_preset = spec.preset.trim().to_ascii_lowercase();
+    let chrome_alps = !lower_preset.starts_with("firefox")
+        && !lower_preset.starts_with("tor")
+        && !lower_preset.starts_with("safari");
+    let active_ech_hash = hash_opt_bytes(active_ech.as_deref());
     let ticket_key = format!(
-        "quic:{}:{}:{}:{}",
+        "quic:{}:{}:{}:{}:{:x}:{:x}:{:x}",
         clean_sni.to_ascii_lowercase(),
         port,
         spec.verify,
-        active_ech.is_some()
+        chrome_alps,
+        ca_hash,
+        identity_hash,
+        active_ech_hash
     );
     let mut final_pair: Option<(quinn::Endpoint, quinn::Connection)> = None;
     let mut last_err: Option<CoreError> = None;
@@ -485,20 +628,23 @@ async fn acquire_h3_conn(
             Ok(Err(e)) => {
                 endpoint.close(0u32.into(), b"handshake_err");
                 if ech_attempt == 0 {
+                    ticket_cache
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .remove(&ticket_key);
                     let retry_cfg = ech_retry_out
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .take();
                     if let Some(fresh) = retry_cfg {
-                        ticket_cache
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .remove(&ticket_key);
-                        let mut cache = ech_cache.lock().await;
-                        cache.insert(
-                            host.to_ascii_lowercase(),
-                            (fresh.clone(), Instant::now() + Duration::from_secs(300)),
-                        );
+                        // draft-ietf-tls-esni §6.1.6: only persist ECH retry configs when outer cert was verified.
+                        if spec.verify {
+                            let mut cache = ech_cache.lock().await;
+                            cache.insert(
+                                clean_sni.to_ascii_lowercase(),
+                                (fresh.clone(), Instant::now() + Duration::from_secs(300)),
+                            );
+                        }
                         active_ech = Some(fresh);
                         continue;
                     }
@@ -545,14 +691,21 @@ async fn acquire_h3_conn(
         None
     };
 
+    let conn_id = conn.stable_id();
     let quinn_conn = h3_quinn::Connection::new(conn.clone());
-    let (mut driver, send_request) = build_h3_session_builder(&spec.preset, spec.quic_options.as_ref())
-        .build(quinn_conn)
-        .await
-        .map_err(|e| {
-            endpoint.close(0u32.into(), b"h3_init_err");
-            CoreError::runtime(format!("[connect] HTTP/3 session init failed: {e}"))
-        })?;
+    let (mut driver, send_request) = tokio::time::timeout(
+        spec.connect_timeout,
+        build_h3_session_builder(&spec.preset, spec.quic_options.as_ref()).build(quinn_conn),
+    )
+    .await
+    .map_err(|_| {
+        endpoint.close(0u32.into(), b"h3_init_timeout");
+        CoreError::runtime("[connect_timeout] HTTP/3 session init timed out")
+    })?
+    .map_err(|e| {
+        endpoint.close(0u32.into(), b"h3_init_err");
+        CoreError::runtime(format!("[connect] HTTP/3 session init failed: {e}"))
+    })?;
 
     let driver_handle = tokio::spawn(async move {
         let _ = futures_util::future::poll_fn(|cx| driver.poll_close(cx)).await;
@@ -561,21 +714,44 @@ async fn acquire_h3_conn(
     let pooled_sr = send_request.clone();
     {
         let mut pool = h3_pool.lock().await;
+        // Prune dead connections first; if still at capacity, evict only the single LRU entry
+        // without aborting in-flight streams on active connections.
         if pool.conns.len() >= 16 {
-            for (_, old) in pool.conns.drain() {
-                old.close();
+            pool.conns.retain(|_, entry| {
+                if entry.is_alive() {
+                    true
+                } else {
+                    entry.close();
+                    false
+                }
+            });
+            if pool.conns.len() >= 16 {
+                if let Some(lru_key) = pool
+                    .conns
+                    .iter()
+                    .min_by_key(|(_, e)| e.last_used)
+                    .map(|(k, _)| k.clone())
+                {
+                    pool.conns.remove(&lru_key);
+                }
             }
         }
-        if let Some(existing) = pool.conns.get(&key) {
+        if let Some(existing) = pool.conns.get_mut(&key) {
             if existing.is_alive() {
-                // Keep the already-alive pooled connection intact; close the redundant one.
+                existing.last_used = Instant::now();
+                let peer_cert = if spec.tls_info {
+                    existing.peer_cert_der()
+                } else {
+                    None
+                };
                 driver_handle.abort();
                 endpoint.close(0u32.into(), b"redundant");
                 return Ok((
                     key,
+                    existing.conn.stable_id(),
                     existing.send_request.clone(),
                     existing.remote_addr.clone(),
-                    existing.peer_certificate.clone(),
+                    peer_cert,
                     existing.ech_accepted,
                     existing.tls_resumed,
                     true,
@@ -590,9 +766,9 @@ async fn acquire_h3_conn(
                 send_request,
                 driver_handle,
                 remote_addr: remote_addr_str.clone(),
-                peer_certificate: peer_cert_der.clone(),
                 ech_accepted,
                 tls_resumed,
+                last_used: Instant::now(),
             },
         ) {
             prev.close();
@@ -601,6 +777,7 @@ async fn acquire_h3_conn(
 
     Ok((
         key,
+        conn_id,
         pooled_sr,
         remote_addr_str,
         peer_cert_der,
@@ -637,8 +814,11 @@ impl Write for SharedVec {
 #[allow(dead_code)]
 pub(crate) enum H3StreamDecoder {
     Identity,
-    Gzip(flate2::write::GzDecoder<SharedVec>, SharedVec),
+    Gzip(flate2::write::MultiGzDecoder<SharedVec>, SharedVec),
+    /// Lazy deflate decoder: inspects first chunk to distinguish RFC 1950 zlib vs raw RFC 1951 deflate.
+    DeflateAuto,
     Zlib(flate2::write::ZlibDecoder<SharedVec>, SharedVec),
+    RawDeflate(flate2::write::DeflateDecoder<SharedVec>, SharedVec),
     Brotli(Box<brotli::DecompressorWriter<SharedVec>>, SharedVec),
     Zstd(zstd::stream::write::Decoder<'static, SharedVec>, SharedVec),
 }
@@ -647,15 +827,14 @@ pub(crate) enum H3StreamDecoder {
 impl H3StreamDecoder {
     pub(crate) fn from_encoding(content_encoding: Option<&str>) -> Self {
         let enc = match content_encoding {
-            Some(s) => s.trim().to_ascii_lowercase(),
+            Some(s) => s.rsplit(',').next().unwrap_or("").trim().to_ascii_lowercase(),
             None => return Self::Identity,
         };
         if enc == "gzip" || enc == "x-gzip" {
             let sink = SharedVec::default();
-            Self::Gzip(flate2::write::GzDecoder::new(sink.clone()), sink)
+            Self::Gzip(flate2::write::MultiGzDecoder::new(sink.clone()), sink)
         } else if enc == "deflate" {
-            let sink = SharedVec::default();
-            Self::Zlib(flate2::write::ZlibDecoder::new(sink.clone()), sink)
+            Self::DeflateAuto
         } else if enc == "br" {
             let sink = SharedVec::default();
             Self::Brotli(Box::new(brotli::DecompressorWriter::new(sink.clone(), 4096)), sink)
@@ -670,52 +849,78 @@ impl H3StreamDecoder {
         }
     }
 
-    pub(crate) fn push(&mut self, input: &[u8]) -> Bytes {
+    pub(crate) fn push(&mut self, input: &[u8]) -> Result<Bytes, String> {
         if input.is_empty() {
-            return Bytes::new();
+            return Ok(Bytes::new());
+        }
+        if matches!(self, Self::DeflateAuto) {
+            let sink_z = SharedVec::default();
+            let mut zdec = flate2::write::ZlibDecoder::new(sink_z.clone());
+            if zdec.write_all(input).is_ok() {
+                let _ = zdec.flush();
+                let out = Bytes::from(sink_z.drain_bytes());
+                *self = Self::Zlib(zdec, sink_z);
+                return Ok(out);
+            }
+            let sink_r = SharedVec::default();
+            let mut rdec = flate2::write::DeflateDecoder::new(sink_r.clone());
+            rdec.write_all(input)
+                .map_err(|e| format!("[request] Stream deflate decode failed: {e}"))?;
+            let _ = rdec.flush();
+            let out = Bytes::from(sink_r.drain_bytes());
+            *self = Self::RawDeflate(rdec, sink_r);
+            return Ok(out);
         }
         match self {
-            Self::Identity => Bytes::copy_from_slice(input),
+            Self::Identity => Ok(Bytes::copy_from_slice(input)),
+            Self::DeflateAuto => unreachable!(),
             Self::Gzip(dec, sink) => {
-                if dec.write_all(input).is_err() {
-                    return Bytes::copy_from_slice(input);
-                }
+                dec.write_all(input)
+                    .map_err(|e| format!("[request] Stream gzip decode failed: {e}"))?;
                 let _ = dec.flush();
-                Bytes::from(sink.drain_bytes())
+                Ok(Bytes::from(sink.drain_bytes()))
             }
             Self::Zlib(dec, sink) => {
-                if dec.write_all(input).is_err() {
-                    return Bytes::copy_from_slice(input);
-                }
+                dec.write_all(input)
+                    .map_err(|e| format!("[request] Stream zlib decode failed: {e}"))?;
                 let _ = dec.flush();
-                Bytes::from(sink.drain_bytes())
+                Ok(Bytes::from(sink.drain_bytes()))
+            }
+            Self::RawDeflate(dec, sink) => {
+                dec.write_all(input)
+                    .map_err(|e| format!("[request] Stream raw deflate decode failed: {e}"))?;
+                let _ = dec.flush();
+                Ok(Bytes::from(sink.drain_bytes()))
             }
             Self::Brotli(dec, sink) => {
-                if dec.write_all(input).is_err() {
-                    return Bytes::copy_from_slice(input);
-                }
+                dec.write_all(input)
+                    .map_err(|e| format!("[request] Stream brotli decode failed: {e}"))?;
                 let _ = dec.flush();
-                Bytes::from(sink.drain_bytes())
+                Ok(Bytes::from(sink.drain_bytes()))
             }
             Self::Zstd(dec, sink) => {
-                if dec.write_all(input).is_err() {
-                    return Bytes::copy_from_slice(input);
-                }
+                dec.write_all(input)
+                    .map_err(|e| format!("[request] Stream zstd decode failed: {e}"))?;
                 let _ = dec.flush();
-                Bytes::from(sink.drain_bytes())
+                Ok(Bytes::from(sink.drain_bytes()))
             }
         }
     }
 
     pub(crate) fn finish(self) -> Bytes {
         match self {
-            Self::Identity => Bytes::new(),
+            Self::Identity | Self::DeflateAuto => Bytes::new(),
             Self::Gzip(mut dec, sink) => {
                 let _ = dec.try_finish();
                 drop(dec);
                 Bytes::from(sink.drain_bytes())
             }
             Self::Zlib(mut dec, sink) => {
+                let _ = dec.try_finish();
+                drop(dec);
+                Bytes::from(sink.drain_bytes())
+            }
+            Self::RawDeflate(mut dec, sink) => {
                 let _ = dec.try_finish();
                 drop(dec);
                 Bytes::from(sink.drain_bytes())
@@ -803,14 +1008,10 @@ async fn open_h3_single_hop(
         }
     }
     for (ck, cv) in &spec.headers {
-        if let Some(pos) = merged.iter().position(|(k, _)| k.eq_ignore_ascii_case(ck)) {
-            merged[pos] = (ck.clone(), cv.clone());
-        } else {
-            merged.push((ck.clone(), cv.clone()));
-        }
+        merged.push((ck.clone(), cv.clone()));
     }
 
-    // Attach cookies from shared RFC 6265 Jar
+    // Attach cookies from shared RFC 6265 Jar (deduplicated; caller overrides jar on duplicate names)
     let jar_cookies: Vec<String> = jar
         .matches(current_url.as_str())
         .map(|c| format!("{}={}", c.name(), c.value()))
@@ -819,11 +1020,7 @@ async fn open_h3_single_hop(
         let jar_hdr = jar_cookies.join("; ");
         if let Some(pos) = merged.iter().position(|(k, _)| k.eq_ignore_ascii_case("cookie")) {
             let existing = merged[pos].1.trim().to_string();
-            if existing.is_empty() {
-                merged[pos].1 = jar_hdr;
-            } else {
-                merged[pos].1 = format!("{jar_hdr}; {existing}");
-            }
+            merged[pos].1 = merge_cookie_header_values(&jar_hdr, &existing);
         } else {
             merged.push(("cookie".to_string(), jar_hdr));
         }
@@ -838,25 +1035,55 @@ async fn open_h3_single_hop(
         });
     }
 
+    let is_idempotent = matches!(
+        method_str,
+        "GET" | "HEAD" | "OPTIONS" | "PUT" | "DELETE" | "TRACE"
+    );
+
     for attempt in 0..2 {
-        let (key, mut send_request, remote_addr_str, peer_cert_der, ech_accepted, tls_resumed, reused) =
-            acquire_h3_conn(
-                spec,
-                &host,
-                port,
-                h3_pool,
-                ech_cache,
-                ticket_cache,
-                doh_resolver,
-                doh_client,
-            )
-            .await?;
+        let (
+            key,
+            conn_id,
+            mut send_request,
+            remote_addr_str,
+            peer_cert_der,
+            ech_accepted,
+            tls_resumed,
+            reused,
+        ) = acquire_h3_conn(
+            spec,
+            &host,
+            port,
+            h3_pool,
+            ech_cache,
+            ticket_cache,
+            doh_resolver,
+            doh_client,
+        )
+        .await?;
+
+        let evict_if_dead = |pool: &mut H3PoolInner| {
+            let should_evict = pool
+                .conns
+                .get(&key)
+                .map(|e| e.conn.stable_id() == conn_id && !e.is_alive())
+                .unwrap_or(false);
+            if should_evict {
+                if let Some(stale) = pool.conns.remove(&key) {
+                    stale.close();
+                }
+            }
+        };
 
         let mut req_builder = http::Request::builder().method(method.clone()).uri(uri.clone());
         for (k, v) in &merged {
             if k.eq_ignore_ascii_case("host")
                 || k.eq_ignore_ascii_case("connection")
                 || k.eq_ignore_ascii_case("transfer-encoding")
+                || k.eq_ignore_ascii_case("keep-alive")
+                || k.eq_ignore_ascii_case("proxy-connection")
+                || k.eq_ignore_ascii_case("upgrade")
+                || (k.eq_ignore_ascii_case("te") && !v.trim().eq_ignore_ascii_case("trailers"))
                 || (body_opt.is_none()
                     && (k.eq_ignore_ascii_case("content-length")
                         || ((method_str == "GET" || method_str == "HEAD")
@@ -880,9 +1107,7 @@ async fn open_h3_single_hop(
             Err(e) => {
                 if reused && attempt == 0 {
                     let mut pool = h3_pool.lock().await;
-                    if let Some(stale) = pool.conns.remove(&key) {
-                        stale.close();
-                    }
+                    evict_if_dead(&mut pool);
                     continue;
                 }
                 return Err(CoreError::runtime(format!(
@@ -894,11 +1119,9 @@ async fn open_h3_single_hop(
         if let Some(body_bytes) = body_opt {
             if !body_bytes.is_empty() {
                 if let Err(e) = stream.send_data(Bytes::copy_from_slice(body_bytes)).await {
-                    if reused && attempt == 0 {
+                    if reused && attempt == 0 && is_idempotent {
                         let mut pool = h3_pool.lock().await;
-                        if let Some(stale) = pool.conns.remove(&key) {
-                            stale.close();
-                        }
+                        evict_if_dead(&mut pool);
                         continue;
                     }
                     return Err(CoreError::runtime(format!(
@@ -908,11 +1131,9 @@ async fn open_h3_single_hop(
             }
         }
         if let Err(e) = stream.finish().await {
-            if reused && attempt == 0 {
+            if reused && attempt == 0 && is_idempotent {
                 let mut pool = h3_pool.lock().await;
-                if let Some(stale) = pool.conns.remove(&key) {
-                    stale.close();
-                }
+                evict_if_dead(&mut pool);
                 continue;
             }
             return Err(CoreError::runtime(format!(
@@ -923,11 +1144,9 @@ async fn open_h3_single_hop(
         let mut resp = match stream.recv_response().await {
             Ok(r) => r,
             Err(e) => {
-                if reused && attempt == 0 {
+                if reused && attempt == 0 && is_idempotent {
                     let mut pool = h3_pool.lock().await;
-                    if let Some(stale) = pool.conns.remove(&key) {
-                        stale.close();
-                    }
+                    evict_if_dead(&mut pool);
                     continue;
                 }
                 return Err(CoreError::runtime(format!(
@@ -956,7 +1175,13 @@ async fn open_h3_single_hop(
                 jar.add(val_s.clone(), current_url.as_str());
             }
             if name_s.eq_ignore_ascii_case("content-encoding") {
-                content_encoding = Some(val_s.clone());
+                match content_encoding {
+                    Some(ref mut existing) => {
+                        existing.push_str(", ");
+                        existing.push_str(&val_s);
+                    }
+                    None => content_encoding = Some(val_s.clone()),
+                }
             }
             if let (Ok(wn), Ok(wv)) = (
                 HeaderName::from_str(&name_s),
@@ -1059,12 +1284,17 @@ pub(crate) async fn execute_h3_request(
                         headers_map,
                     ));
                     let stripped_body = status_code == 303
-                        || ((status_code == 301 || status_code == 302)
-                            && current_method != "GET"
-                            && current_method != "HEAD");
+                        || ((status_code == 301 || status_code == 302) && current_method == "POST");
                     if stripped_body {
-                        current_method = "GET".to_string();
+                        if current_method != "HEAD" {
+                            current_method = "GET".to_string();
+                        }
                         current_body = None;
+                    }
+                    if current_url.host_str().map(str::to_ascii_lowercase)
+                        != next_url.host_str().map(str::to_ascii_lowercase)
+                    {
+                        spec.ech_config_list = None;
                     }
                     crate::sanitize_redirect_headers(
                         &mut spec.headers,
@@ -1191,12 +1421,17 @@ pub(crate) async fn execute_h3_stream(
                         headers_map,
                     ));
                     let stripped_body = status_code == 303
-                        || ((status_code == 301 || status_code == 302)
-                            && current_method != "GET"
-                            && current_method != "HEAD");
+                        || ((status_code == 301 || status_code == 302) && current_method == "POST");
                     if stripped_body {
-                        current_method = "GET".to_string();
+                        if current_method != "HEAD" {
+                            current_method = "GET".to_string();
+                        }
                         current_body = None;
+                    }
+                    if current_url.host_str().map(str::to_ascii_lowercase)
+                        != next_url.host_str().map(str::to_ascii_lowercase)
+                    {
+                        spec.ech_config_list = None;
                     }
                     crate::sanitize_redirect_headers(
                         &mut spec.headers,
@@ -1219,39 +1454,50 @@ pub(crate) async fn execute_h3_stream(
             let decoder = H3StreamDecoder::from_encoding(content_encoding.as_deref());
 
             // Incremental QUIC DATA frame stream: zero whole-body buffering in RAM.
+            let read_timeout = spec.timeout;
             let body_stream: BodyStream = Box::pin(futures_util::stream::unfold(
-                (stream, Some(decoder)),
-                |(mut req_stream, mut dec_opt)| async move {
+                (stream, Some(decoder), read_timeout),
+                |(mut req_stream, mut dec_opt, rt)| async move {
                     let dec = dec_opt.as_mut()?;
                     loop {
-                        match req_stream.recv_data().await {
-                            Ok(Some(mut buf)) => {
+                        match tokio::time::timeout(rt, req_stream.recv_data()).await {
+                            Err(_) => {
+                                dec_opt.take();
+                                return Some((
+                                    Err(CoreError::runtime("[timeout] HTTP/3 stream read timed out")),
+                                    (req_stream, None, rt),
+                                ));
+                            }
+                            Ok(Ok(Some(mut buf))) => {
                                 let raw = buf.copy_to_bytes(buf.remaining());
                                 if raw.is_empty() {
                                     continue;
                                 }
-                                let out = match dec {
-                                    H3StreamDecoder::Identity => raw,
-                                    _ => dec.push(&raw),
+                                let out = match dec.push(&raw) {
+                                    Ok(b) => b,
+                                    Err(e) => {
+                                        dec_opt.take();
+                                        return Some((Err(CoreError::runtime(e)), (req_stream, None, rt)));
+                                    }
                                 };
                                 if !out.is_empty() {
-                                    return Some((Ok(out), (req_stream, dec_opt)));
+                                    return Some((Ok(out), (req_stream, dec_opt, rt)));
                                 }
                             }
-                            Ok(None) => {
+                            Ok(Ok(None)) => {
                                 let finished = dec_opt.take().map(|d| d.finish()).unwrap_or_default();
                                 if !finished.is_empty() {
-                                    return Some((Ok(finished), (req_stream, None)));
+                                    return Some((Ok(finished), (req_stream, None, rt)));
                                 }
                                 return None;
                             }
-                            Err(e) => {
+                            Ok(Err(e)) => {
                                 dec_opt.take();
                                 return Some((
                                     Err(CoreError::runtime(format!(
                                         "[request] HTTP/3 recv_data failed: {e}"
                                     ))),
-                                    (req_stream, None),
+                                    (req_stream, None, rt),
                                 ));
                             }
                         }

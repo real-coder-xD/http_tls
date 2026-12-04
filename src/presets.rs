@@ -9,6 +9,24 @@ pub(crate) struct ResolvedEmulation {
     pub sec_ch_ua_override: Option<String>,
 }
 
+fn first_number(s: &str) -> Option<u32> {
+    let mut started = false;
+    let mut buf = String::new();
+    for ch in s.chars() {
+        if ch.is_ascii_digit() {
+            started = true;
+            buf.push(ch);
+        } else if started {
+            break;
+        }
+    }
+    if buf.is_empty() {
+        None
+    } else {
+        buf.parse().ok()
+    }
+}
+
 pub(crate) fn platform_from_name(lower: &str) -> Platform {
     if lower.contains("android") {
         Platform::Android
@@ -87,8 +105,7 @@ pub(crate) fn resolve_emulation(preset: &str) -> ResolvedEmulation {
         };
     }
     if lower.starts_with("chrome") {
-        let digits: String = lower.chars().filter(|c| c.is_ascii_digit()).collect();
-        let ver: u32 = digits.parse().unwrap_or(149);
+        let ver: u32 = first_number(&lower).unwrap_or(149);
         let profile = match ver {
             0..=100 => Profile::Chrome100,
             101..=103 => Profile::Chrome101,
@@ -152,8 +169,7 @@ pub(crate) fn resolve_emulation(preset: &str) -> ResolvedEmulation {
     }
 
     if lower.starts_with("edge") {
-        let digits: String = lower.chars().filter(|c| c.is_ascii_digit()).collect();
-        let ver: u32 = digits.parse().unwrap_or(148);
+        let ver: u32 = first_number(&lower).unwrap_or(148);
         let profile = match ver {
             0..=110 => Profile::Edge101,
             111..=125 => Profile::Edge122,
@@ -176,7 +192,13 @@ pub(crate) fn resolve_emulation(preset: &str) -> ResolvedEmulation {
             _ => Profile::Edge148,
         };
         let (ua_ov, ch_ov) = if ver > 148 {
-            let ua = format!("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{ver}.0.0.0 Safari/537.36 Edg/{ver}.0.0.0");
+            let base = match platform {
+                Platform::MacOS => format!("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{ver}.0.0.0 Safari/537.36"),
+                Platform::Linux => format!("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{ver}.0.0.0 Safari/537.36"),
+                Platform::Android => format!("Mozilla/5.0 (Linux; Android 14; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{ver}.0.0.0 Mobile Safari/537.36"),
+                _ => format!("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{ver}.0.0.0 Safari/537.36"),
+            };
+            let ua = format!("{base} Edg/{ver}.0.0.0");
             let ch = chromium_sec_ch_ua(ver, "Microsoft Edge");
             (Some(ua), Some(ch))
         } else {
@@ -190,8 +212,7 @@ pub(crate) fn resolve_emulation(preset: &str) -> ResolvedEmulation {
     }
 
     if lower.starts_with("firefox") || lower.starts_with("tor") {
-        let digits: String = lower.chars().filter(|c| c.is_ascii_digit()).collect();
-        let ver: u32 = if lower.starts_with("tor") { 128 } else { digits.parse().unwrap_or(151) };
+        let ver: u32 = if lower.starts_with("tor") { 128 } else { first_number(&lower).unwrap_or(151) };
         let profile = if lower.contains("android") {
             Profile::FirefoxAndroid135
         } else if lower.contains("private") && ver >= 136 {
@@ -220,7 +241,12 @@ pub(crate) fn resolve_emulation(preset: &str) -> ResolvedEmulation {
             }
         };
         let ua_ov = if !lower.starts_with("tor") && ver > 151 {
-            Some(format!("Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:{ver}.0) Gecko/20100101 Firefox/{ver}.0"))
+            Some(match platform {
+                Platform::MacOS => format!("Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:{ver}.0) Gecko/20100101 Firefox/{ver}.0"),
+                Platform::Linux => format!("Mozilla/5.0 (X11; Linux x86_64; rv:{ver}.0) Gecko/20100101 Firefox/{ver}.0"),
+                Platform::Android => format!("Mozilla/5.0 (Android 14; Mobile; rv:{ver}.0) Gecko/{ver}.0 Firefox/{ver}.0"),
+                _ => format!("Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:{ver}.0) Gecko/20100101 Firefox/{ver}.0"),
+            })
         } else {
             None
         };
@@ -279,8 +305,7 @@ pub(crate) fn resolve_emulation(preset: &str) -> ResolvedEmulation {
     }
 
     if lower.starts_with("opera") {
-        let digits: String = lower.chars().filter(|c| c.is_ascii_digit()).collect();
-        let ver: u32 = digits.parse().unwrap_or(131);
+        let ver: u32 = first_number(&lower).unwrap_or(131);
         let profile = match ver {
             0..=116 => Profile::Opera116,
             117 => Profile::Opera117,
@@ -342,10 +367,10 @@ pub(crate) fn default_h3_browser_headers(
 ) -> Vec<(String, String)> {
     let lower = preset.trim().to_lowercase().replace('-', "_");
     let platform = platform_from_name(&lower);
-    let digits: String = lower.chars().filter(|c| c.is_ascii_digit()).collect();
+    let first_num = first_number(&lower);
 
     if lower.starts_with("firefox") || lower.starts_with("tor") {
-        let ver: u32 = if lower.starts_with("tor") { 128 } else { digits.parse().unwrap_or(151) };
+        let ver: u32 = if lower.starts_with("tor") { 128 } else { first_num.unwrap_or(151) };
         let ua = ua_ov.map(|s| s.to_string()).unwrap_or_else(|| match platform {
             Platform::MacOS => format!("Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:{ver}.0) Gecko/20100101 Firefox/{ver}.0"),
             Platform::Linux => format!("Mozilla/5.0 (X11; Linux x86_64; rv:{ver}.0) Gecko/20100101 Firefox/{ver}.0"),
@@ -390,11 +415,11 @@ pub(crate) fn default_h3_browser_headers(
     }
 
     let (ver, brand) = if lower.starts_with("edge") {
-        (digits.parse::<u32>().unwrap_or(148), "Microsoft Edge")
+        (first_num.unwrap_or(148), "Microsoft Edge")
     } else if lower.starts_with("opera") {
-        (digits.parse::<u32>().unwrap_or(131), "Opera")
+        (first_num.unwrap_or(131), "Opera")
     } else {
-        (digits.parse::<u32>().unwrap_or(149), "Google Chrome")
+        (first_num.unwrap_or(149), "Google Chrome")
     };
 
     let ch = ch_ov
@@ -475,14 +500,25 @@ pub fn supported_presets() -> Vec<&'static str> {
 #[cfg_attr(feature = "python", pyfunction)]
 pub fn is_verified_preset(preset: &str) -> bool {
     let lower = preset.trim().to_lowercase().replace('-', "_");
-    if matches!(lower.as_str(), "random" | "weighted_random" | "auto" | "chrome" | "default") {
+    if matches!(
+        lower.as_str(),
+        "random" | "weighted_random" | "auto" | "chrome" | "default" | "safari_18_4"
+    ) {
         return true;
     }
-    let resolved = resolve_emulation(&lower);
-    resolved.ua_override.is_none()
-        && resolved.sec_ch_ua_override.is_none()
-        && !lower.starts_with("safari_27")
-        && !lower.starts_with("safari27")
+    let presets = supported_presets();
+    if presets.contains(&lower.as_str()) {
+        return true;
+    }
+    // Also accept supported base presets with explicit platform suffix (e.g. chrome_148_linux, firefox_150_macos)
+    for suffix in ["_macos", "_mac", "_linux", "_windows", "_android"] {
+        if let Some(base) = lower.strip_suffix(suffix) {
+            if presets.contains(&base) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -496,9 +532,16 @@ mod tests {
         assert!(ch.contains("\"Google Chrome\";v=\"152\""));
         assert!(ch.contains("Not"));
         assert!(is_verified_preset("chrome_149"));
+        assert!(is_verified_preset("chrome_148_linux"));
         assert!(is_verified_preset("firefox_151"));
         assert!(is_verified_preset("safari_26_4"));
         assert!(!is_verified_preset("chrome_160"));
+        assert!(!is_verified_preset("unknown_browser_xyz"));
+        assert_eq!(first_number("chrome_131_win10"), Some(131));
         assert!(supported_presets().len() >= 100);
+        let edge_mac = resolve_emulation("edge_160_macos");
+        assert!(edge_mac.ua_override.unwrap().contains("Macintosh"));
+        let ff_linux = resolve_emulation("firefox_160_linux");
+        assert!(ff_linux.ua_override.unwrap().contains("Linux"));
     }
 }

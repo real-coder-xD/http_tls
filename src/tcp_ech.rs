@@ -5,10 +5,11 @@
 //! `SSLKEYLOGFILE` / `keylog_file`, and incremental chunk-by-chunk HTTP/2 streaming.
 
 use crate::doh::{fetch_ech_config_list, DohResolver, EchCache};
+use crate::h3_transport::{hash_opt_bytes, merge_cookie_header_values};
 use crate::options::RawHttp2Config;
 use crate::quic_boring::{
-    cert_decompress_brotli, cert_decompress_zlib, cert_decompress_zstd, keylog_cb,
-    keylog_ex_data_idx, load_ca_certs_into_store, load_client_identity, TicketCache,
+    attach_keylog_path, cert_decompress_brotli, cert_decompress_zlib, cert_decompress_zstd,
+    keylog_cb, load_ca_certs_into_store, load_client_identity, TicketCache,
 };
 use crate::socks5_udp::percent_decode;
 use crate::H3StreamDecoder;
@@ -98,11 +99,9 @@ unsafe extern "C" fn tcp_new_session_cb(
     0
 }
 
-/// Owns `SslContext` before `_keylog_path` so `SSL_CTX_free` always runs while the
-/// `ex_data` CString pointer is still valid.
+/// Wrapper around BoringSSL `SslContext` (keylog path is owned by `SSL_CTX` `ex_data` destructor).
 struct TcpSslCtx {
     ctx: SslContext,
-    _keylog_path: Option<CString>,
 }
 
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
@@ -398,7 +397,7 @@ async fn connect_tcp_target(
         if low.starts_with("socks5://") || low.starts_with("socks5h://") {
             let stream = tokio::time::timeout(
                 timeout,
-                connect_via_socks5_tcp(proxy_url, host, port),
+                connect_via_socks5_tcp(proxy_url, host, port, local_address),
             )
             .await
             .map_err(|_| "[connect_timeout] SOCKS5 TCP CONNECT timed out".to_string())?
@@ -415,7 +414,12 @@ async fn connect_tcp_target(
     }
 
     let prefer_v6 = local_address.map(|ip| ip.is_ipv6());
-    let sa = resolve_tcp_target(host, port, resolve_entries, doh_resolver, prefer_v6).await?;
+    let sa = tokio::time::timeout(
+        timeout,
+        resolve_tcp_target(host, port, resolve_entries, doh_resolver, prefer_v6),
+    )
+    .await
+    .map_err(|_| "[connect_timeout] TCP ECH DNS lookup timed out".to_string())??;
 
     let fut = async {
         if let Some(ip) = local_address {
@@ -454,23 +458,43 @@ async fn resolve_tcp_target(
             }
         }
     }
-    if let Ok(ip) = IpAddr::from_str(host.trim_matches(|c| c == '[' || c == ']')) {
+    let clean = host.trim_matches(|c| c == '[' || c == ']');
+    if let Ok(ip) = IpAddr::from_str(clean) {
+        if let Some(want_v6) = prefer_ipv6 {
+            if ip.is_ipv6() != want_v6 {
+                return Err(format!(
+                    "[connect] local_address family mismatch for target '{clean}'"
+                ));
+            }
+        }
         return Ok(SocketAddr::new(ip, port));
     }
     if let Some(doh) = doh_resolver {
-        return doh
-            .resolve_socket_addr(host, port, prefer_ipv6)
+        let sa = doh
+            .resolve_socket_addr(clean, port, prefer_ipv6)
             .await
-            .map_err(|e| format!("[connect] DoH DNS lookup failed: {e}"));
+            .map_err(|e| format!("[connect] DoH DNS lookup failed: {e}"))?;
+        if let Some(want_v6) = prefer_ipv6 {
+            if sa.is_ipv6() != want_v6 {
+                return Err(format!(
+                    "[connect] local_address family mismatch: resolved {sa} for '{clean}'"
+                ));
+            }
+        }
+        return Ok(sa);
     }
-    let addrs: Vec<SocketAddr> = lookup_host(format!("{host}:{port}"))
+    let addrs: Vec<SocketAddr> = lookup_host((clean, port))
         .await
-        .map_err(|e| format!("[connect] DNS lookup failed for '{host}:{port}': {e}"))?
+        .map_err(|e| format!("[connect] DNS lookup failed for '{clean}:{port}': {e}"))?
         .collect();
     if let Some(want_v6) = prefer_ipv6 {
         if let Some(&matched) = addrs.iter().find(|a| a.is_ipv6() == want_v6) {
             return Ok(matched);
         }
+        return Err(format!(
+            "[connect] No matching {} address resolved for '{clean}:{port}'",
+            if want_v6 { "IPv6" } else { "IPv4" }
+        ));
     }
     if let Some(&v4) = addrs.iter().find(|a| a.is_ipv4()) {
         return Ok(v4);
@@ -478,18 +502,64 @@ async fn resolve_tcp_target(
     addrs
         .into_iter()
         .next()
-        .ok_or_else(|| format!("[connect] No addresses resolved for '{host}:{port}'"))
+        .ok_or_else(|| format!("[connect] No addresses resolved for '{clean}:{port}'"))
 }
 
-async fn connect_via_socks5_tcp(proxy_url: &str, dst_host: &str, dst_port: u16) -> io::Result<TcpStream> {
+async fn connect_via_socks5_tcp(
+    proxy_url: &str,
+    dst_host: &str,
+    dst_port: u16,
+    local_address: Option<IpAddr>,
+) -> io::Result<TcpStream> {
     let parsed = url::Url::parse(proxy_url.trim())
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("Invalid proxy URL: {e}")))?;
     let p_host = parsed
         .host_str()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Proxy URL missing host"))?;
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Proxy URL missing host"))?
+        .trim_matches(|c| c == '[' || c == ']');
     let p_port = parsed.port().unwrap_or(1080);
 
-    let mut tcp = TcpStream::connect(format!("{p_host}:{p_port}")).await?;
+    let mut proxy_addrs: Vec<SocketAddr> = lookup_host((p_host, p_port)).await?.collect();
+    if proxy_addrs.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            format!("No addresses resolved for SOCKS5 proxy '{p_host}:{p_port}'"),
+        ));
+    }
+    proxy_addrs.sort_by_key(|a| a.is_ipv6());
+    let mut tcp_opt: Option<TcpStream> = None;
+    let mut last_err: Option<io::Error> = None;
+    for sa in proxy_addrs {
+        let res = if let Some(ip) = local_address {
+            if ip.is_ipv6() != sa.is_ipv6() {
+                continue;
+            }
+            let sock = if sa.is_ipv6() {
+                TcpSocket::new_v6()?
+            } else {
+                TcpSocket::new_v4()?
+            };
+            sock.bind(SocketAddr::new(ip, 0))?;
+            sock.connect(sa).await
+        } else {
+            TcpStream::connect(sa).await
+        };
+        match res {
+            Ok(s) => {
+                tcp_opt = Some(s);
+                break;
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    let mut tcp = match tcp_opt {
+        Some(s) => s,
+        None => {
+            return Err(last_err.unwrap_or_else(|| {
+                io::Error::new(io::ErrorKind::ConnectionRefused, "SOCKS5 TCP connect failed")
+            }));
+        }
+    };
     let _ = tcp.set_nodelay(true);
 
     let has_auth = !parsed.username().is_empty() || parsed.password().is_some();
@@ -504,6 +574,12 @@ async fn connect_via_socks5_tcp(proxy_url: &str, dst_host: &str, dst_port: u16) 
         return Err(io::Error::new(io::ErrorKind::InvalidData, "Invalid SOCKS5 version"));
     }
     if rep[1] == 0x02 {
+        if !has_auth {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "SOCKS5 proxy requires username/password authentication",
+            ));
+        }
         let user_dec = percent_decode(parsed.username());
         let pass_dec = percent_decode(parsed.password().unwrap_or(""));
         let u = user_dec.as_bytes();
@@ -523,29 +599,48 @@ async fn connect_via_socks5_tcp(proxy_url: &str, dst_host: &str, dst_port: u16) 
         tcp.write_all(&req).await?;
         let mut arep = [0u8; 2];
         tcp.read_exact(&mut arep).await?;
-        if arep[1] != 0x00 {
+        if arep[0] != 0x01 || arep[1] != 0x00 {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "SOCKS5 auth failed"));
         }
     } else if rep[1] != 0x00 {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "SOCKS5 auth rejected"));
     }
 
-    // CMD = 0x01 CONNECT using ATYP=0x03 (domain)
-    let h_bytes = dst_host.as_bytes();
-    if h_bytes.len() > 255 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Target hostname exceeds 255 bytes for SOCKS5 ATYP_DOMAIN",
-        ));
+    // CMD = 0x01 CONNECT: RFC 1928 proper ATYP (IPv4=0x01, IPv6=0x04, Domain=0x03)
+    let clean_dst = dst_host.trim_matches(|c| c == '[' || c == ']');
+    let mut creq = Vec::with_capacity(22);
+    match IpAddr::from_str(clean_dst) {
+        Ok(IpAddr::V4(v4)) => {
+            creq.extend_from_slice(&[0x05, 0x01, 0x00, 0x01]);
+            creq.extend_from_slice(&v4.octets());
+        }
+        Ok(IpAddr::V6(v6)) => {
+            creq.extend_from_slice(&[0x05, 0x01, 0x00, 0x04]);
+            creq.extend_from_slice(&v6.octets());
+        }
+        Err(_) => {
+            let h_bytes = clean_dst.as_bytes();
+            if h_bytes.len() > 255 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Target hostname exceeds 255 bytes for SOCKS5 ATYP_DOMAIN",
+                ));
+            }
+            creq.extend_from_slice(&[0x05, 0x01, 0x00, 0x03, h_bytes.len() as u8]);
+            creq.extend_from_slice(h_bytes);
+        }
     }
-    let mut creq = Vec::with_capacity(7 + h_bytes.len());
-    creq.extend_from_slice(&[0x05, 0x01, 0x00, 0x03, h_bytes.len() as u8]);
-    creq.extend_from_slice(h_bytes);
     creq.extend_from_slice(&dst_port.to_be_bytes());
     tcp.write_all(&creq).await?;
 
     let mut hdr = [0u8; 4];
     tcp.read_exact(&mut hdr).await?;
+    if hdr[0] != 0x05 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Invalid SOCKS5 CONNECT reply version {}", hdr[0]),
+        ));
+    }
     if hdr[1] != 0x00 {
         return Err(io::Error::new(
             io::ErrorKind::ConnectionRefused,
@@ -604,7 +699,6 @@ fn build_boring_tcp_ctx(
     }
 
     let ctx = builder.build();
-    let mut keylog_cstr: Option<CString> = None;
     unsafe {
         let raw_ctx = ctx.as_ptr();
         ffi::SSL_CTX_set_min_proto_version(raw_ctx, ffi::TLS1_3_VERSION as u16);
@@ -641,19 +735,13 @@ fn build_boring_tcp_ctx(
             .map(|v| !v.trim().is_empty())
             .unwrap_or(false);
         if let Some(kl) = keylog_file {
-            if let Ok(c_kl) = CString::new(kl) {
-                ffi::SSL_CTX_set_ex_data(raw_ctx, keylog_ex_data_idx(), c_kl.as_ptr() as *mut c_void);
-                ffi::SSL_CTX_set_keylog_callback(raw_ctx, Some(keylog_cb));
-                keylog_cstr = Some(c_kl);
-            }
+            attach_keylog_path(raw_ctx, kl);
         } else if want_env_kl {
             ffi::SSL_CTX_set_keylog_callback(raw_ctx, Some(keylog_cb));
         }
+        ffi::ERR_clear_error();
     }
-    Ok(TcpSslCtx {
-        ctx,
-        _keylog_path: keylog_cstr,
-    })
+    Ok(TcpSslCtx { ctx })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -702,7 +790,23 @@ async fn open_tcp_ech_single_hop(
     let lower = spec.preset.trim().to_ascii_lowercase();
     let chrome_alps = !lower.starts_with("firefox") && !lower.starts_with("tor") && !lower.starts_with("safari");
 
-    let ticket_key = format!("tcp:{}:{}:{}:true", clean_sni.to_ascii_lowercase(), port, spec.verify);
+    let ca_hash = hash_opt_bytes(spec.ca_bundle.as_deref());
+    let id_hash = spec
+        .identity_pair
+        .as_ref()
+        .map(|(c, k)| hash_opt_bytes(Some(c)) ^ hash_opt_bytes(Some(k)).rotate_left(17))
+        .unwrap_or(0);
+    let ech_hash = hash_opt_bytes(active_ech.as_deref());
+    let ticket_key = format!(
+        "tcp:{}:{}:{}:{}:{:x}:{:x}:{:x}",
+        clean_sni.to_ascii_lowercase(),
+        port,
+        spec.verify,
+        chrome_alps,
+        ca_hash,
+        id_hash,
+        ech_hash
+    );
     let saved_ticket = ticket_cache
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -725,8 +829,11 @@ async fn open_tcp_ech_single_hop(
         .await?;
 
         let mut ssl = Ssl::new(&tcp_ctx.ctx).map_err(|e| format!("[ssl] Ssl::new failed: {e}"))?;
-        ssl.set_hostname(clean_sni)
-            .map_err(|e| format!("[ssl] set_hostname failed: {e}"))?;
+        // RFC 6066 §3: never send IP literals in TLS SNI.
+        if IpAddr::from_str(clean_sni).is_err() {
+            ssl.set_hostname(clean_sni)
+                .map_err(|e| format!("[ssl] set_hostname failed: {e}"))?;
+        }
 
         if let Some(ref ech_bytes) = active_ech {
             if !ech_bytes.is_empty() {
@@ -741,15 +848,14 @@ async fn open_tcp_ech_single_hop(
         unsafe {
             let raw_ssl = ssl.as_ptr();
             // Attach ticket target owned by BoringSSL via CRYPTO_EX_free destructor
-            let target = Box::new(TcpTicketTarget {
+            let raw_target = Box::into_raw(Box::new(TcpTicketTarget {
                 cache: Arc::clone(ticket_cache),
                 key: ticket_key.clone(),
-            });
-            ffi::SSL_set_ex_data(
-                raw_ssl,
-                tcp_ticket_ex_idx(),
-                Box::into_raw(target) as *mut c_void,
-            );
+            }));
+            if ffi::SSL_set_ex_data(raw_ssl, tcp_ticket_ex_idx(), raw_target as *mut c_void) != 1 {
+                drop(Box::from_raw(raw_target));
+                ffi::ERR_clear_error();
+            }
 
             if spec.verify {
                 if let Ok(c_sni) = CString::new(clean_sni) {
@@ -770,9 +876,12 @@ async fn open_tcp_ech_single_hop(
                     if !sess.is_null() {
                         ffi::SSL_set_session(raw_ssl, sess);
                         ffi::SSL_SESSION_free(sess);
+                    } else {
+                        ffi::ERR_clear_error();
                     }
                 }
             }
+            ffi::ERR_clear_error();
         }
 
         let mut tls_stream =
@@ -783,6 +892,12 @@ async fn open_tcp_ech_single_hop(
                 break;
             }
             Ok(Err(e)) => {
+                if attempt == 0 && saved_ticket.is_some() {
+                    ticket_cache
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .remove(&ticket_key);
+                }
                 if attempt == 0 {
                     let retry_cfg = unsafe {
                         let raw_ssl = tls_stream.ssl().as_ptr();
@@ -800,11 +915,14 @@ async fn open_tcp_ech_single_hop(
                             .lock()
                             .unwrap_or_else(|p| p.into_inner())
                             .remove(&ticket_key);
-                        let mut cache = ech_cache.lock().await;
-                        cache.insert(
-                            clean_sni.to_ascii_lowercase(),
-                            (fresh.clone(), Instant::now() + Duration::from_secs(300)),
-                        );
+                        // draft-ietf-tls-esni §6.1.6: only persist ECH retry configs when outer cert was verified.
+                        if spec.verify {
+                            let mut cache = ech_cache.lock().await;
+                            cache.insert(
+                                clean_sni.to_ascii_lowercase(),
+                                (fresh.clone(), Instant::now() + Duration::from_secs(300)),
+                            );
+                        }
                         active_ech = Some(fresh);
                         continue;
                     }
@@ -823,6 +941,10 @@ async fn open_tcp_ech_single_hop(
         Some(pair) => pair,
         None => return Err(last_err),
     };
+
+    if tls_stream.ssl().selected_alpn_protocol() != Some(b"h2") {
+        return Err("[connect] Server did not negotiate HTTP/2 (h2) ALPN over TCP ECH".to_string());
+    }
 
     let ech_accepted = tls_stream.ssl().ech_accepted();
     let tls_resumed = tls_stream.ssl().session_reused();
@@ -876,7 +998,7 @@ async fn open_tcp_ech_single_hop(
         let jar_hdr = jar_cookies.join("; ");
         if let Some(pos) = merged.iter().position(|(k, _)| k.eq_ignore_ascii_case("cookie")) {
             let ex = merged[pos].1.trim().to_string();
-            merged[pos].1 = if ex.is_empty() { jar_hdr } else { format!("{jar_hdr}; {ex}") };
+            merged[pos].1 = merge_cookie_header_values(&jar_hdr, &ex);
         } else {
             merged.push(("cookie".to_string(), jar_hdr));
         }
@@ -895,6 +1017,10 @@ async fn open_tcp_ech_single_hop(
         if k.eq_ignore_ascii_case("host")
             || k.eq_ignore_ascii_case("connection")
             || k.eq_ignore_ascii_case("transfer-encoding")
+            || k.eq_ignore_ascii_case("keep-alive")
+            || k.eq_ignore_ascii_case("proxy-connection")
+            || k.eq_ignore_ascii_case("upgrade")
+            || (k.eq_ignore_ascii_case("te") && !v.trim().eq_ignore_ascii_case("trailers"))
             || (body_opt.is_none()
                 && (k.eq_ignore_ascii_case("content-length")
                     || ((method_str == "GET" || method_str == "HEAD")
@@ -942,7 +1068,13 @@ async fn open_tcp_ech_single_hop(
             jar.add(val_s.clone(), current_url.as_str());
         }
         if name_s.eq_ignore_ascii_case("content-encoding") {
-            content_encoding = Some(val_s.clone());
+            match content_encoding {
+                Some(ref mut existing) => {
+                    existing.push_str(", ");
+                    existing.push_str(&val_s);
+                }
+                None => content_encoding = Some(val_s.clone()),
+            }
         }
         if let (Ok(wn), Ok(wv)) = (
             HeaderName::from_str(&name_s),
@@ -1029,11 +1161,17 @@ pub async fn execute_tcp_ech_request(
                     ));
                     let stripped_body = open.status_code == 303
                         || ((open.status_code == 301 || open.status_code == 302)
-                            && current_method != "GET"
-                            && current_method != "HEAD");
+                            && current_method == "POST");
                     if stripped_body {
-                        current_method = "GET".to_string();
+                        if current_method != "HEAD" {
+                            current_method = "GET".to_string();
+                        }
                         current_body = None;
+                    }
+                    if current_url.host_str().map(str::to_ascii_lowercase)
+                        != next_url.host_str().map(str::to_ascii_lowercase)
+                    {
+                        spec.ech_config_list = None;
                     }
                     crate::sanitize_redirect_headers(
                         &mut spec.headers,
@@ -1132,11 +1270,17 @@ pub async fn execute_tcp_ech_stream(
                     ));
                     let stripped_body = open.status_code == 303
                         || ((open.status_code == 301 || open.status_code == 302)
-                            && current_method != "GET"
-                            && current_method != "HEAD");
+                            && current_method == "POST");
                     if stripped_body {
-                        current_method = "GET".to_string();
+                        if current_method != "HEAD" {
+                            current_method = "GET".to_string();
+                        }
                         current_body = None;
+                    }
+                    if current_url.host_str().map(str::to_ascii_lowercase)
+                        != next_url.host_str().map(str::to_ascii_lowercase)
+                    {
+                        spec.ech_config_list = None;
                     }
                     crate::sanitize_redirect_headers(
                         &mut spec.headers,
@@ -1151,37 +1295,48 @@ pub async fn execute_tcp_ech_stream(
             }
 
             let decoder = H3StreamDecoder::from_encoding(open.content_encoding.as_deref());
+            let read_timeout = spec.timeout;
             let body_stream: TcpEchBodyStream = Box::pin(futures_util::stream::unfold(
-                (open.recv_stream, Some(decoder), open.conn_guard),
-                |(mut recv, mut dec_opt, conn_guard)| async move {
+                (open.recv_stream, Some(decoder), open.conn_guard, read_timeout),
+                |(mut recv, mut dec_opt, conn_guard, rt)| async move {
                     let dec = dec_opt.as_mut()?;
                     loop {
-                        match recv.data().await {
-                            Some(Ok(chunk)) => {
+                        match tokio::time::timeout(rt, recv.data()).await {
+                            Err(_) => {
+                                dec_opt.take();
+                                return Some((
+                                    Err("[timeout] TCP ECH stream read timed out".to_string()),
+                                    (recv, None, conn_guard, rt),
+                                ));
+                            }
+                            Ok(Some(Ok(chunk))) => {
                                 let _ = recv.flow_control().release_capacity(chunk.len());
                                 if chunk.is_empty() {
                                     continue;
                                 }
-                                let out = match dec {
-                                    H3StreamDecoder::Identity => chunk,
-                                    _ => dec.push(&chunk),
+                                let out = match dec.push(&chunk) {
+                                    Ok(b) => b,
+                                    Err(e) => {
+                                        dec_opt.take();
+                                        return Some((Err(e), (recv, None, conn_guard, rt)));
+                                    }
                                 };
                                 if !out.is_empty() {
-                                    return Some((Ok(out), (recv, dec_opt, conn_guard)));
+                                    return Some((Ok(out), (recv, dec_opt, conn_guard, rt)));
                                 }
                             }
-                            None => {
+                            Ok(None) => {
                                 let finished = dec_opt.take().map(|d| d.finish()).unwrap_or_default();
                                 if !finished.is_empty() {
-                                    return Some((Ok(finished), (recv, None, conn_guard)));
+                                    return Some((Ok(finished), (recv, None, conn_guard, rt)));
                                 }
                                 return None;
                             }
-                            Some(Err(e)) => {
+                            Ok(Some(Err(e))) => {
                                 dec_opt.take();
                                 return Some((
                                     Err(format!("[request] HTTP/2 body read failed: {e}")),
-                                    (recv, None, conn_guard),
+                                    (recv, None, conn_guard, rt),
                                 ));
                             }
                         }

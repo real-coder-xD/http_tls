@@ -38,7 +38,7 @@ type SharedDoc = Arc<Mutex<SendDoc>>;
 // ---------------------------------------------------------------------------
 // CSS3 Pseudo-Element Parsing (::text, ::attr(name))
 // ---------------------------------------------------------------------------
-#[derive(PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 enum CssExtractMode {
     Elements,
     Text,
@@ -47,20 +47,60 @@ enum CssExtractMode {
 
 fn split_css_pseudo(raw: &str) -> (&str, CssExtractMode) {
     let trimmed = raw.trim();
-    if let Some(base) = trimmed.strip_suffix("::text") {
-        let b = base.trim();
-        return (if b.is_empty() { "*" } else { b }, CssExtractMode::Text);
+    // Only split `::text` or `::attr(...)` when located at quote/bracket/paren depth 0 at the end.
+    let bytes = trimmed.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut last_top_pseudo: Option<usize> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => quote = Some(b),
+            b'(' => paren += 1,
+            b')' => paren = (paren - 1).max(0),
+            b'[' => bracket += 1,
+            b']' => bracket = (bracket - 1).max(0),
+            b':' if paren == 0 && bracket == 0 && i + 1 < bytes.len() && bytes[i + 1] == b':' => {
+                last_top_pseudo = Some(i);
+                i += 2;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
     }
-    if let Some(idx) = trimmed.rfind("::attr(") {
-        if trimmed.ends_with(')') {
-            let attr_name = trimmed[idx + 7..trimmed.len() - 1]
-                .trim()
-                .trim_matches(|c| c == '"' || c == '\'');
+
+    if let Some(idx) = last_top_pseudo {
+        let tail = &trimmed[idx..];
+        if tail == "::text" {
             let base = trimmed[..idx].trim();
-            return (
-                if base.is_empty() { "*" } else { base },
-                CssExtractMode::Attr(attr_name.to_string()),
-            );
+            return (if base.is_empty() { "*" } else { base }, CssExtractMode::Text);
+        }
+        if let Some(rest) = tail.strip_prefix("::attr(") {
+            if let Some(inner) = rest.strip_suffix(')') {
+                // Ensure no extra unquoted `)` appears before the end (e.g. `::attr(href):not(.x)`)
+                if !inner.contains(')') {
+                    let attr_name = inner.trim().trim_matches(|c| c == '"' || c == '\'');
+                    let base = trimmed[..idx].trim();
+                    return (
+                        if base.is_empty() { "*" } else { base },
+                        CssExtractMode::Attr(attr_name.to_string()),
+                    );
+                }
+            }
         }
     }
     (trimmed, CssExtractMode::Elements)
@@ -392,7 +432,26 @@ fn parse_xpath_steps(expr: &str) -> Result<(bool, Vec<XPathStep>), String> {
         if raw_step.is_empty() {
             continue;
         }
-        steps.push(parse_single_step(raw_step, cur_desc)?);
+        // XPath 1.0 `//` expands to `/descendant-or-self::node()/`. When the following step
+        // uses `@attr` or an explicit `axis::`, emit the descendant-or-self step explicitly
+        // so `//@href` and `//div//following-sibling::p` preserve descendant traversal.
+        let needs_desc_prefix = cur_desc
+            && (raw_step.starts_with('@')
+                || raw_step
+                    .split('[')
+                    .next()
+                    .map(|h| h.contains("::"))
+                    .unwrap_or(false));
+        if needs_desc_prefix {
+            steps.push(XPathStep {
+                axis: XPathAxis::DescendantOrSelf,
+                test: XPathNodeTest::AnyNode,
+                predicates: Vec::new(),
+            });
+            steps.push(parse_single_step(raw_step, false)?);
+        } else {
+            steps.push(parse_single_step(raw_step, cur_desc)?);
+        }
     }
 
     Ok((is_abs, steps))
@@ -542,18 +601,38 @@ fn normalize_ws(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+const MAX_EXPR_DEPTH: usize = 64;
+
 fn unquote_literal(s: &str) -> Option<String> {
     let t = s.trim();
-    if t.len() >= 2
-        && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')))
-    {
-        Some(t[1..t.len() - 1].to_string())
-    } else {
-        None
+    if t.len() < 2 {
+        return None;
     }
+    let q = t.as_bytes()[0];
+    if (q != b'"' && q != b'\'') || t.as_bytes()[t.len() - 1] != q {
+        return None;
+    }
+    // Reject unescaped interior matching quotes (e.g. `'a', 'b'`)
+    let inner = &t[1..t.len() - 1];
+    let ib = inner.as_bytes();
+    let mut i = 0;
+    while i < ib.len() {
+        if ib[i] == b'\\' && i + 1 < ib.len() {
+            i += 2;
+            continue;
+        }
+        if ib[i] == q {
+            return None;
+        }
+        i += 1;
+    }
+    Some(inner.to_string())
 }
 
-fn eval_xpath_string_expr(node: &NodeRef<'_>, expr: &str) -> String {
+fn eval_xpath_string_expr_d(node: &NodeRef<'_>, expr: &str, depth: usize) -> String {
+    if depth > MAX_EXPR_DEPTH {
+        return String::new();
+    }
     let e = expr.trim();
     if let Some(lit) = unquote_literal(e) {
         return lit;
@@ -584,18 +663,18 @@ fn eval_xpath_string_expr(node: &NodeRef<'_>, expr: &str) -> String {
         let val = if inner.is_empty() {
             node.text().to_string()
         } else {
-            eval_xpath_string_expr(node, inner)
+            eval_xpath_string_expr_d(node, inner, depth + 1)
         };
         return normalize_ws(&val);
     }
     if let Some(inner) = strip_func_call(e, "string") {
-        return eval_xpath_string_expr(node, if inner.is_empty() { "." } else { inner });
+        return eval_xpath_string_expr_d(node, if inner.is_empty() { "." } else { inner }, depth + 1);
     }
     if let Some(inner) = strip_func_call(e, "substring-before") {
         let args = split_top_level(inner, ',');
         if args.len() == 2 {
-            let hay = eval_xpath_string_expr(node, &args[0]);
-            let sep = eval_xpath_string_expr(node, &args[1]);
+            let hay = eval_xpath_string_expr_d(node, &args[0], depth + 1);
+            let sep = eval_xpath_string_expr_d(node, &args[1], depth + 1);
             if sep.is_empty() {
                 return String::new();
             }
@@ -608,8 +687,8 @@ fn eval_xpath_string_expr(node: &NodeRef<'_>, expr: &str) -> String {
     if let Some(inner) = strip_func_call(e, "substring-after") {
         let args = split_top_level(inner, ',');
         if args.len() == 2 {
-            let hay = eval_xpath_string_expr(node, &args[0]);
-            let sep = eval_xpath_string_expr(node, &args[1]);
+            let hay = eval_xpath_string_expr_d(node, &args[0], depth + 1);
+            let sep = eval_xpath_string_expr_d(node, &args[1], depth + 1);
             if sep.is_empty() {
                 return hay;
             }
@@ -619,9 +698,10 @@ fn eval_xpath_string_expr(node: &NodeRef<'_>, expr: &str) -> String {
                 .unwrap_or_default();
         }
     }
-    // Relative child/subpath string value (e.g. `span` or `.//a/@href`)
-    if let Ok((_, steps)) = parse_xpath_steps(e) {
-        if let Ok(vals) = eval_steps_from_nodes(node.tree, vec![node.id], &steps) {
+    // Child/subpath or absolute XPath string value (e.g. `span`, `.//a/@href`, `//meta/@content`)
+    if let Ok((is_abs, steps)) = parse_xpath_steps(e) {
+        let start_id = if is_abs { node.tree.root().id } else { node.id };
+        if let Ok(vals) = eval_steps_from_nodes(node.tree, vec![start_id], &steps) {
             for v in vals {
                 match v {
                     XPathValue::Str(s) => return s,
@@ -637,8 +717,59 @@ fn eval_xpath_string_expr(node: &NodeRef<'_>, expr: &str) -> String {
     String::new()
 }
 
-fn eval_xpath_number_expr(node: &NodeRef<'_>, expr: &str, pos: usize, last: usize) -> Option<f64> {
-    let e = expr.trim();
+/// Find the rightmost top-level binary `+` or `-` operator (outside quotes/parens/brackets),
+/// ensuring `-` inside hyphenated NCNames (like `string-length` or `data-item`) is NOT split.
+fn find_rightmost_add_sub(expr: &str) -> Option<(usize, u8)> {
+    let bytes = expr.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut found: Option<(usize, u8)> = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => quote = Some(b),
+            b'(' => paren += 1,
+            b')' => paren = (paren - 1).max(0),
+            b'[' => bracket += 1,
+            b']' => bracket = (bracket - 1).max(0),
+            b'+' if paren == 0 && bracket == 0 && i > 0 => {
+                found = Some((i, b'+'));
+            }
+            b'-' if paren == 0 && bracket == 0 && i > 0 => {
+                // Only treat `-` as binary subtraction if preceded by whitespace, `)`, `]`, or digit
+                // (avoids splitting NCNames like `string-length`, `data-item`, `following-sibling`).
+                let prev = bytes[i - 1];
+                let is_sep = prev.is_ascii_whitespace()
+                    || prev == b')'
+                    || prev == b']'
+                    || prev.is_ascii_digit();
+                if is_sep {
+                    found = Some((i, b'-'));
+                }
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+fn eval_xpath_number_expr_d(
+    node: &NodeRef<'_>,
+    expr: &str,
+    pos: usize,
+    last: usize,
+    depth: usize,
+) -> Option<f64> {
+    if depth > MAX_EXPR_DEPTH {
+        return None;
+    }
+    let e = unwrap_outer_parens(expr);
     if e == "position()" {
         return Some(pos as f64);
     }
@@ -648,31 +779,26 @@ fn eval_xpath_number_expr(node: &NodeRef<'_>, expr: &str, pos: usize, last: usiz
     if let Ok(n) = e.parse::<f64>() {
         return Some(n);
     }
-    if let Some((lhs, rhs)) = e.split_once('-') {
-        if !lhs.trim().is_empty() && !rhs.trim().is_empty() {
+    if let Some((idx, op)) = find_rightmost_add_sub(e) {
+        let lhs = e[..idx].trim();
+        let rhs = e[idx + 1..].trim();
+        if !lhs.is_empty() && !rhs.is_empty() {
             if let (Some(a), Some(b)) = (
-                eval_xpath_number_expr(node, lhs, pos, last),
-                eval_xpath_number_expr(node, rhs, pos, last),
+                eval_xpath_number_expr_d(node, lhs, pos, last, depth + 1),
+                eval_xpath_number_expr_d(node, rhs, pos, last, depth + 1),
             ) {
-                return Some(a - b);
+                return Some(if op == b'+' { a + b } else { a - b });
             }
         }
     }
-    if let Some((lhs, rhs)) = e.split_once('+') {
-        if let (Some(a), Some(b)) = (
-            eval_xpath_number_expr(node, lhs, pos, last),
-            eval_xpath_number_expr(node, rhs, pos, last),
-        ) {
-            return Some(a + b);
-        }
-    }
     if let Some(inner) = strip_func_call(e, "string-length") {
-        let s = eval_xpath_string_expr(node, if inner.is_empty() { "." } else { inner });
+        let s = eval_xpath_string_expr_d(node, if inner.is_empty() { "." } else { inner }, depth + 1);
         return Some(s.chars().count() as f64);
     }
     if let Some(inner) = strip_func_call(e, "count") {
-        if let Ok((_, steps)) = parse_xpath_steps(inner) {
-            if let Ok(vals) = eval_steps_from_nodes(node.tree, vec![node.id], &steps) {
+        if let Ok((is_abs, steps)) = parse_xpath_steps(inner) {
+            let start_id = if is_abs { node.tree.root().id } else { node.id };
+            if let Ok(vals) = eval_steps_from_nodes(node.tree, vec![start_id], &steps) {
                 return Some(vals.len() as f64);
             }
         }
@@ -682,15 +808,41 @@ fn eval_xpath_number_expr(node: &NodeRef<'_>, expr: &str, pos: usize, last: usiz
 
 fn strip_func_call<'a>(expr: &'a str, name: &str) -> Option<&'a str> {
     let t = expr.trim();
-    if t.len() <= name.len() + 2 || !t.ends_with(')') {
+    let tb = t.as_bytes();
+    let nb = name.as_bytes();
+    // Byte-safe prefix comparison (avoids UTF-8 char-boundary panics) and supports 0-arg `fn()`.
+    if tb.len() < nb.len() + 2 || tb[tb.len() - 1] != b')' {
         return None;
     }
-    let prefix = &t[..name.len()];
-    if prefix.eq_ignore_ascii_case(name) && t.as_bytes()[name.len()] == b'(' {
-        Some(t[name.len() + 1..t.len() - 1].trim())
-    } else {
-        None
+    if !tb[..nb.len()].eq_ignore_ascii_case(nb) || tb[nb.len()] != b'(' {
+        return None;
     }
+    // Verify that the opening `(` at `nb.len()` matches the final `)` at `tb.len() - 1`.
+    let mut depth = 0i32;
+    let mut quote: Option<u8> = None;
+    for (i, &b) in tb[nb.len()..].iter().enumerate() {
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => quote = Some(b),
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    if nb.len() + i == tb.len() - 1 {
+                        return Some(t[nb.len() + 1..tb.len() - 1].trim());
+                    }
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn unwrap_outer_parens(s: &str) -> &str {
@@ -732,6 +884,19 @@ fn unwrap_outer_parens(s: &str) -> &str {
 }
 
 fn eval_xpath_predicate(node: &NodeRef<'_>, pred: &str, pos: usize, last: usize) -> bool {
+    eval_xpath_predicate_d(node, pred, pos, last, 0)
+}
+
+fn eval_xpath_predicate_d(
+    node: &NodeRef<'_>,
+    pred: &str,
+    pos: usize,
+    last: usize,
+    depth: usize,
+) -> bool {
+    if depth > MAX_EXPR_DEPTH {
+        return false;
+    }
     let e = unwrap_outer_parens(pred);
     if e.is_empty() {
         return true;
@@ -742,7 +907,7 @@ fn eval_xpath_predicate(node: &NodeRef<'_>, pred: &str, pos: usize, last: usize)
     if or_parts.len() > 1 {
         return or_parts
             .iter()
-            .any(|p| eval_xpath_predicate(node, p, pos, last));
+            .any(|p| eval_xpath_predicate_d(node, p, pos, last, depth + 1));
     }
 
     // 2. Boolean AND
@@ -750,16 +915,16 @@ fn eval_xpath_predicate(node: &NodeRef<'_>, pred: &str, pos: usize, last: usize)
     if and_parts.len() > 1 {
         return and_parts
             .iter()
-            .all(|p| eval_xpath_predicate(node, p, pos, last));
+            .all(|p| eval_xpath_predicate_d(node, p, pos, last, depth + 1));
     }
 
     // 3. Negation `not(...)`
     if let Some(inner) = strip_func_call(e, "not") {
-        return !eval_xpath_predicate(node, inner, pos, last);
+        return !eval_xpath_predicate_d(node, inner, pos, last, depth + 1);
     }
 
     // 4. Pure positional numeric expression: `[1]`, `[last()]`, `[last()-1]`
-    if let Some(num) = eval_xpath_number_expr(node, e, pos, last) {
+    if let Some(num) = eval_xpath_number_expr_d(node, e, pos, last, depth + 1) {
         return (pos as f64 - num).abs() < 1e-9;
     }
 
@@ -768,16 +933,15 @@ fn eval_xpath_predicate(node: &NodeRef<'_>, pred: &str, pos: usize, last: usize)
         if let Some(idx) = find_top_level_op(e, op) {
             let lhs = e[..idx].trim();
             let rhs = e[idx + op.len()..].trim();
-            if matches!(op, "<=" | ">=" | "<" | ">")
-                || (eval_xpath_number_expr(node, lhs, pos, last).is_some()
-                    && eval_xpath_number_expr(node, rhs, pos, last).is_some())
-            {
-                let a = eval_xpath_number_expr(node, lhs, pos, last)
-                    .or_else(|| eval_xpath_string_expr(node, lhs).trim().parse::<f64>().ok());
-                let b = eval_xpath_number_expr(node, rhs, pos, last)
-                    .or_else(|| eval_xpath_string_expr(node, rhs).trim().parse::<f64>().ok());
-                if let (Some(x), Some(y)) = (a, b) {
-                    return match op {
+            let num_l = eval_xpath_number_expr_d(node, lhs, pos, last, depth + 1);
+            let num_r = eval_xpath_number_expr_d(node, rhs, pos, last, depth + 1);
+            if matches!(op, "<=" | ">=" | "<" | ">") || num_l.is_some() || num_r.is_some() {
+                let a = num_l
+                    .or_else(|| eval_xpath_string_expr_d(node, lhs, depth + 1).trim().parse::<f64>().ok());
+                let b = num_r
+                    .or_else(|| eval_xpath_string_expr_d(node, rhs, depth + 1).trim().parse::<f64>().ok());
+                return match (a, b) {
+                    (Some(x), Some(y)) => match op {
                         "=" => (x - y).abs() < 1e-9,
                         "!=" => (x - y).abs() >= 1e-9,
                         "<" => x < y,
@@ -785,11 +949,12 @@ fn eval_xpath_predicate(node: &NodeRef<'_>, pred: &str, pos: usize, last: usize)
                         ">" => x > y,
                         ">=" => x >= y,
                         _ => false,
-                    };
-                }
+                    },
+                    _ => op == "!=",
+                };
             }
-            let sa = eval_xpath_string_expr(node, lhs);
-            let sb = eval_xpath_string_expr(node, rhs);
+            let sa = eval_xpath_string_expr_d(node, lhs, depth + 1);
+            let sb = eval_xpath_string_expr_d(node, rhs, depth + 1);
             return match op {
                 "=" => sa == sb,
                 "!=" => sa != sb,
@@ -802,24 +967,24 @@ fn eval_xpath_predicate(node: &NodeRef<'_>, pred: &str, pos: usize, last: usize)
     if let Some(inner) = strip_func_call(e, "contains") {
         let args = split_top_level(inner, ',');
         if args.len() == 2 {
-            let hay = eval_xpath_string_expr(node, &args[0]);
-            let needle = eval_xpath_string_expr(node, &args[1]);
+            let hay = eval_xpath_string_expr_d(node, &args[0], depth + 1);
+            let needle = eval_xpath_string_expr_d(node, &args[1], depth + 1);
             return hay.contains(&needle);
         }
     }
     if let Some(inner) = strip_func_call(e, "starts-with") {
         let args = split_top_level(inner, ',');
         if args.len() == 2 {
-            let hay = eval_xpath_string_expr(node, &args[0]);
-            let needle = eval_xpath_string_expr(node, &args[1]);
+            let hay = eval_xpath_string_expr_d(node, &args[0], depth + 1);
+            let needle = eval_xpath_string_expr_d(node, &args[1], depth + 1);
             return hay.starts_with(&needle);
         }
     }
     if let Some(inner) = strip_func_call(e, "ends-with") {
         let args = split_top_level(inner, ',');
         if args.len() == 2 {
-            let hay = eval_xpath_string_expr(node, &args[0]);
-            let needle = eval_xpath_string_expr(node, &args[1]);
+            let hay = eval_xpath_string_expr_d(node, &args[0], depth + 1);
+            let needle = eval_xpath_string_expr_d(node, &args[1], depth + 1);
             return hay.ends_with(&needle);
         }
     }
@@ -829,9 +994,10 @@ fn eval_xpath_predicate(node: &NodeRef<'_>, pred: &str, pos: usize, last: usize)
         return node.attr(attr.trim()).is_some();
     }
 
-    // 8. Child/subpath existence `[span]` or `[a[@href]]`
-    if let Ok((_, steps)) = parse_xpath_steps(e) {
-        if let Ok(vals) = eval_steps_from_nodes(node.tree, vec![node.id], &steps) {
+    // 8. Child/subpath or absolute existence `[span]`, `[a[@href]]`, `[//h1]`
+    if let Ok((is_abs, steps)) = parse_xpath_steps(e) {
+        let start_id = if is_abs { node.tree.root().id } else { node.id };
+        if let Ok(vals) = eval_steps_from_nodes(node.tree, vec![start_id], &steps) {
             return !vals.is_empty();
         }
     }
@@ -1656,7 +1822,27 @@ fn json_val_truthy(v: &Value) -> bool {
     }
 }
 
+fn json_numbers_equal(a: &Value, b: &Value) -> bool {
+    if let (Some(ia), Some(ib)) = (a.as_i64(), b.as_i64()) {
+        return ia == ib;
+    }
+    if let (Some(ua), Some(ub)) = (a.as_u64(), b.as_u64()) {
+        return ua == ub;
+    }
+    if let (Some(fa), Some(fb)) = (a.as_f64(), b.as_f64()) {
+        return fa == fb;
+    }
+    a == b
+}
+
 fn eval_json_filter_expr(item: &Value, expr: &str) -> bool {
+    eval_json_filter_expr_d(item, expr, 0)
+}
+
+fn eval_json_filter_expr_d(item: &Value, expr: &str, depth: usize) -> bool {
+    if depth > MAX_EXPR_DEPTH {
+        return false;
+    }
     let e = unwrap_outer_parens(expr);
     if e.is_empty() {
         return true;
@@ -1668,7 +1854,7 @@ fn eval_json_filter_expr(item: &Value, expr: &str) -> bool {
             split_top_level_keyword(e, sep)
         };
         if parts.len() > 1 {
-            return parts.iter().any(|p| eval_json_filter_expr(item, p));
+            return parts.iter().any(|p| eval_json_filter_expr_d(item, p, depth + 1));
         }
     }
     for sep in ["&&", "and"] {
@@ -1678,16 +1864,16 @@ fn eval_json_filter_expr(item: &Value, expr: &str) -> bool {
             split_top_level_keyword(e, sep)
         };
         if parts.len() > 1 {
-            return parts.iter().all(|p| eval_json_filter_expr(item, p));
+            return parts.iter().all(|p| eval_json_filter_expr_d(item, p, depth + 1));
         }
     }
     if let Some(rest) = e.strip_prefix('!') {
         if !rest.starts_with('=') {
-            return !eval_json_filter_expr(item, rest);
+            return !eval_json_filter_expr_d(item, rest, depth + 1);
         }
     }
     if let Some(inner) = strip_func_call(e, "not") {
-        return !eval_json_filter_expr(item, inner);
+        return !eval_json_filter_expr_d(item, inner, depth + 1);
     }
 
     for op in ["==", "!=", "<=", ">=", "=", "<", ">"] {
@@ -1696,27 +1882,16 @@ fn eval_json_filter_expr(item: &Value, expr: &str) -> bool {
             let rhs = eval_json_filter_operand(item, &e[idx + op.len()..]);
             return match (lhs, rhs) {
                 (Some(a), Some(b)) => match op {
-                    "==" | "=" => {
-                        if let (Some(fa), Some(fb)) = (a.as_f64(), b.as_f64()) {
-                            (fa - fb).abs() < 1e-9
-                        } else {
-                            a == b
-                        }
-                    }
-                    "!=" => {
-                        if let (Some(fa), Some(fb)) = (a.as_f64(), b.as_f64()) {
-                            (fa - fb).abs() >= 1e-9
-                        } else {
-                            a != b
-                        }
-                    }
+                    "==" | "=" => json_numbers_equal(&a, &b),
+                    "!=" => !json_numbers_equal(&a, &b),
                     "<" => a.as_f64().zip(b.as_f64()).map(|(x, y)| x < y).unwrap_or(false),
                     "<=" => a.as_f64().zip(b.as_f64()).map(|(x, y)| x <= y).unwrap_or(false),
                     ">" => a.as_f64().zip(b.as_f64()).map(|(x, y)| x > y).unwrap_or(false),
                     ">=" => a.as_f64().zip(b.as_f64()).map(|(x, y)| x >= y).unwrap_or(false),
                     _ => false,
                 },
-                _ => false,
+                (None, Some(_)) | (Some(_), None) => op == "!=",
+                (None, None) => matches!(op, "==" | "="),
             };
         }
     }
@@ -1726,21 +1901,44 @@ fn eval_json_filter_expr(item: &Value, expr: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn collect_recursive_key(val: &Value, key: &str, rest: &[JsonToken], out: &mut Vec<Value>) {
+fn collect_recursive_key(
+    val: &Value,
+    key: &str,
+    rest: &[JsonToken],
+    out: &mut Vec<Value>,
+    depth: usize,
+) {
+    if depth > 128 {
+        return;
+    }
     match val {
         Value::Object(map) => {
-            if let Some(target) = map.get(key) {
-                if let Some(sub) = eval_json_tokens(target, rest) {
-                    out.push(sub);
+            if key == "*" {
+                for child in map.values() {
+                    if let Some(sub) = eval_json_tokens(child, rest) {
+                        out.push(sub);
+                    }
+                    collect_recursive_key(child, key, rest, out, depth + 1);
                 }
-            }
-            for child in map.values() {
-                collect_recursive_key(child, key, rest, out);
+            } else {
+                if let Some(target) = map.get(key) {
+                    if let Some(sub) = eval_json_tokens(target, rest) {
+                        out.push(sub);
+                    }
+                }
+                for child in map.values() {
+                    collect_recursive_key(child, key, rest, out, depth + 1);
+                }
             }
         }
         Value::Array(arr) => {
             for item in arr {
-                collect_recursive_key(item, key, rest, out);
+                if key == "*" {
+                    if let Some(sub) = eval_json_tokens(item, rest) {
+                        out.push(sub);
+                    }
+                }
+                collect_recursive_key(item, key, rest, out, depth + 1);
             }
         }
         _ => {}
@@ -1750,7 +1948,7 @@ fn collect_recursive_key(val: &Value, key: &str, rest: &[JsonToken], out: &mut V
 fn resolve_slice_bound(bound: Option<isize>, len: usize, default_val: usize) -> usize {
     match bound {
         None => default_val,
-        Some(v) if v < 0 => len.saturating_sub((-v) as usize),
+        Some(v) if v < 0 => len.saturating_sub(v.unsigned_abs()),
         Some(v) => (v as usize).min(len),
     }
 }
@@ -1766,7 +1964,7 @@ fn eval_json_tokens(val: &Value, tokens: &[JsonToken]) -> Option<Value> {
             Value::Array(arr) => {
                 let idx = k.parse::<isize>().ok()?;
                 let resolved = if idx < 0 {
-                    arr.len().checked_sub((-idx) as usize)?
+                    arr.len().checked_sub(idx.unsigned_abs())?
                 } else {
                     idx as usize
                 };
@@ -1776,7 +1974,7 @@ fn eval_json_tokens(val: &Value, tokens: &[JsonToken]) -> Option<Value> {
         },
         JsonToken::RecursiveKey(k) => {
             let mut collected = Vec::new();
-            collect_recursive_key(val, k, rest, &mut collected);
+            collect_recursive_key(val, k, rest, &mut collected, 0);
             Some(Value::Array(collected))
         }
         JsonToken::Index(idx) => {
@@ -1784,7 +1982,7 @@ fn eval_json_tokens(val: &Value, tokens: &[JsonToken]) -> Option<Value> {
                 return None;
             };
             let resolved = if *idx < 0 {
-                arr.len().checked_sub((-*idx) as usize)?
+                arr.len().checked_sub(idx.unsigned_abs())?
             } else {
                 *idx as usize
             };
@@ -2583,12 +2781,39 @@ const XPATH_AXES: &[&str] = &[
 
 #[allow(dead_code)]
 pub fn is_xpath_query(q: &str) -> bool {
-    q.starts_with('/')
+    if q.starts_with('/')
         || q.starts_with("./")
         || q.starts_with("../")
         || q.starts_with('(')
         || q.starts_with('@')
-        || XPATH_AXES.iter().any(|axis| q.contains(axis))
+    {
+        return true;
+    }
+    // Only match XPath axis tokens outside quoted strings and CSS `[...]` attribute selectors.
+    let bytes = q.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut bracket = 0i32;
+    for (i, &b) in bytes.iter().enumerate() {
+        if let Some(qc) = quote {
+            if b == qc {
+                quote = None;
+            }
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => quote = Some(b),
+            b'[' => bracket += 1,
+            b']' => bracket = (bracket - 1).max(0),
+            _ if bracket == 0 => {
+                let tail = &q[i..];
+                if XPATH_AXES.iter().any(|axis| tail.starts_with(axis)) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -2645,5 +2870,55 @@ mod tests {
             .collect();
         prices.sort();
         assert_eq!(prices, vec![5, 10, 25, 40]);
+    }
+
+    #[test]
+    fn test_extraction_regression_fixes() {
+        // 1. UTF-8 safe strip_func_call, 0-arg functions, and balanced parens
+        assert_eq!(strip_func_call("string-length()", "string-length"), Some(""));
+        assert_eq!(strip_func_call("not(@a) = not(@b)", "not"), None);
+        assert_eq!(strip_func_call("đây_là_utf8()", "not"), None);
+        assert_eq!(unquote_literal("'a', 'b'"), None);
+        assert_eq!(unquote_literal("'hello'"), Some("hello".to_string()));
+
+        // 2. CSS pseudo splitting & XPath axis routing inside quotes/brackets
+        assert!(!is_xpath_query(r#"a[href*="descendant::"]"#));
+        assert_eq!(
+            split_css_pseudo(r#"div[data-x="a::text"]::attr(data-x)"#),
+            (r#"div[data-x="a::text"]"#, CssExtractMode::Attr("data-x".to_string()))
+        );
+
+        // 3. XPath //@href, numeric equality, left-to-right arithmetic, count(//li), recursion guard
+        let html = r#"<html><body><ul><li data-price="10.0">A</li><li data-price="20">B</li></ul><a href="/x">X</a><a href="/y">Y</a></body></html>"#;
+        let doc = Document::from(html);
+        let root_id = doc.tree.root().id;
+        let to_strs = |expr: &str| -> Vec<String> {
+            eval_xpath_branch(&doc.tree, root_id, expr)
+                .unwrap()
+                .into_iter()
+                .filter_map(|v| match v {
+                    XPathValue::Str(s) => Some(s),
+                    XPathValue::Node(_) => None,
+                })
+                .collect()
+        };
+        assert_eq!(to_strs("//@href"), vec!["/x".to_string(), "/y".to_string()]);
+        assert_eq!(to_strs("//li[@data-price = 10]/text()"), vec!["A".to_string()]);
+        assert_eq!(to_strs("//li[10 - 3 - 6]/text()"), vec!["A".to_string()]);
+        assert_eq!(to_strs("//a[count(//li) = 2]/@href"), vec!["/x".to_string(), "/y".to_string()]);
+        let deep = format!("{}@href{}", "not(".repeat(80), ")".repeat(80));
+        let _ = eval_xpath_branch(&doc.tree, root_id, &format!("//a[{deep}]"));
+
+        // 4. JSONPath isize::MIN, != on missing key, exact 64-bit int comparison, $..*
+        let raw = r#"{"big":9007199254740993,"items":[{"id":1,"tag":"x"},{"id":2}]}"#;
+        let root: Value = serde_json::from_str(raw).unwrap();
+        let t_big = parse_json_path("$[?(@.big == 9007199254740992)]").unwrap();
+        assert!(eval_json_tokens(&root, &t_big).is_none() || eval_json_tokens(&root, &t_big) == Some(serde_json::json!([])));
+        let t_neq = parse_json_path("items[?(@.tag != 'x')].id").unwrap();
+        assert_eq!(eval_json_tokens(&root, &t_neq), Some(serde_json::json!([2])));
+        let t_min = parse_json_path("items[-9223372036854775808]").unwrap();
+        assert_eq!(eval_json_tokens(&root, &t_min), None);
+        let t_wild = parse_json_path("items..*").unwrap();
+        assert!(eval_json_tokens(&root, &t_wild).is_some());
     }
 }

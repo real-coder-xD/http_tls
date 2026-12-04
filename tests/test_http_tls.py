@@ -148,7 +148,27 @@ class _Handler(BaseHTTPRequestHandler):
         else:
             self._send(404, b"not found")
 
+    def do_HEAD(self):
+        if self.path == "/redirect":
+            self._send(302, b"", [("Location", "/echo")])
+        else:
+            self._send(200, b"")
+
     def do_POST(self):
+        if self.path == "/flaky_upload":
+            length = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(length) if length > 0 else b""
+            _FLAKY_COUNTER["retry"] = _FLAKY_COUNTER.get("retry", 0) + 1
+            if _FLAKY_COUNTER["retry"] == 1:
+                self._send(503, b"retry")
+                return
+            payload = {
+                "content_type": self.headers.get("Content-Type"),
+                "body": body.decode("utf-8", errors="replace"),
+                "length": len(body),
+            }
+            self._send(200, json.dumps(payload).encode(), [("Content-Type", "application/json")])
+            return
         if self.path == "/redir307":
             length = int(self.headers.get("Content-Length", "0"))
             if length > 0:
@@ -853,4 +873,162 @@ def test_quic_options_and_tcp_ech_h2_config(http_server):
         http_tls.Session(quic_options={"max_concurrent_bidi_streams": 0})
     with pytest.raises(ValueError):
         http_tls.Session(quic_options={"max_field_section_size": 512})
+
+
+def test_bugfix_regressions_python_and_rust(http_server):
+    import io
+    from http_tls.cli import _parse_headers
+    from http_tls.solvers import _SingleflightCoordinator
+    from http_tls.structures import CaseInsensitiveDict
+
+    base, _ = http_server
+
+    # 1. CaseInsensitiveDict MutableMapping compliance
+    cid = CaseInsensitiveDict({"Content-Type": "application/json", "X-Test": "1"})
+    assert dict(cid) == {"Content-Type": "application/json", "X-Test": "1"}
+    assert cid == {"content-type": "application/json", "x-test": "1"}
+    assert cid.setdefault("x-test", "2") == "1"
+    assert cid.setdefault("X-New", "9") == "9"
+    assert cid.pop("X-NEW") == "9"
+    assert (cid | {"x-extra": "ok"})["X-Extra"] == "ok"
+    assert dict(cid.lower_items())["content-type"] == "application/json"
+
+    # 2. DigestAuth SHA-512-256, multi-challenge parsing, nc reset on nonce change, auth-int
+    auth = DigestAuth("user", "pass")
+    parsed = auth.parse_challenge(
+        'Basic realm="ignored", Digest realm="my\\"realm", nonce="n1", qop="auth, auth-int", algorithm=SHA-512-256, Basic realm="after"'
+    )
+    assert parsed is not None
+    assert parsed["realm"] == 'my"realm'
+    assert parsed["nonce"] == "n1"
+    assert parsed["algorithm"] == "SHA-512-256"
+    hdr1 = auth.build_header("POST", "https://example.test/api?x=1", parsed)
+    hdr2 = auth.build_header("POST", "https://example.test/api?x=1", parsed)
+    assert "nc=00000001" in hdr1 and "nc=00000002" in hdr2
+    parsed_n2 = {**parsed, "nonce": "n2", "qop": "auth-int"}
+    hdr3 = auth.build_header("POST", "https://example.test/api?x=1", parsed_n2, body=b"hello")
+    assert "nc=00000001" in hdr3 and "qop=auth-int" in hdr3
+
+    # 3. Response.ok equality, encoding setter re-decoding, text->content, iter_lines CRLF, links, alt_svc ma=0
+    r_ok = http_tls.Response(200, {"Content-Type": "text/plain; charset=latin-1"}, "https://t.test/", content=b"caf\xe9")
+    assert r_ok.ok == True  # noqa: E712
+    assert r_ok.ok != False  # noqa: E712
+    assert r_ok.text == "café"
+    r_ok.encoding = "ascii"
+    assert r_ok.text == "caf\ufffd"
+
+    r_txt = http_tls.Response(200, {}, "https://t.test/", text="hello")
+    assert r_txt.content == b"hello"
+
+    r_crlf = http_tls.Response(200, {}, "https://t.test/", content=b"a\r\nb\r\nc")
+    assert list(r_crlf.iter_lines(chunk_size=2, decode_unicode=True)) == ["a", "b", "c"]
+    assert list(r_crlf.iter_lines(chunk_size=2, decode_unicode=True, delimiter="\r\n")) == ["a", "b", "c"]
+    with pytest.raises(ValueError):
+        list(r_crlf.iter_content(chunk_size=0))
+
+    r_links = http_tls.Response(
+        200,
+        {"Link": '<https://a.test/items?p=1,2>; rel="next"; title="a, b", <https://a.test/last>; rel="last"'},
+        "https://a.test/",
+        content=b"",
+    )
+    assert r_links.links["next"]["url"] == "https://a.test/items?p=1,2"
+    assert r_links.links["last"]["url"] == "https://a.test/last"
+
+    r_alt0 = http_tls.Response(200, {"Alt-Svc": 'h3=":443"; ma=0'}, "https://a.test/", content=b"")
+    assert r_alt0.alt_svc == {}
+
+    # 4. Per-request cookie isolation (must NOT leak into session jar or subsequent requests)
+    with Session(base_url=base) as s:
+        r_one = s.get("/echo", cookies={"ephemeral": "only_once"})
+        assert "ephemeral=only_once" in (r_one.json()["cookie"] or "")
+        r_two = s.get("/echo")
+        assert "ephemeral" not in (r_two.json()["cookie"] or "")
+        # Concurrent gather with distinct per-request cookies
+        resps = s.gather(
+            [
+                {"url": "/echo", "cookies": {"req_tok": "tok_A"}},
+                {"url": "/echo", "cookies": {"req_tok": "tok_B"}},
+                {"url": "/echo"},
+            ],
+            concurrency=3,
+        )
+        assert "req_tok=tok_A" in (resps[0].json()["cookie"] or "") and "tok_B" not in (resps[0].json()["cookie"] or "")
+        assert "req_tok=tok_B" in (resps[1].json()["cookie"] or "") and "tok_A" not in (resps[1].json()["cookie"] or "")
+        assert "req_tok" not in (resps[2].json()["cookie"] or "")
+
+        # Cookies pop/setdefault/list_records
+        s.cookies.set("k1", "v1", domain="a.test")
+        assert any(rec["name"] == "k1" and rec["domain"] == "a.test" for rec in s.cookies.list_records())
+        assert s.cookies.setdefault("k2", "v2") == "v2"
+        assert s.cookies.pop("k2") == "v2"
+
+        # head(follow_redirects=True) respects follow_redirects
+        rh = s.head("/redirect", follow_redirects=True)
+        assert rh.status_code == 200 and rh.url.endswith("/echo")
+
+        # Multi-value params and None skipping
+        rp = s.get("/echo", params={"tag": ["a", "b"], "skip": None})
+        assert "tag=a&tag=b" in rp.json()["path"] and "skip" not in rp.json()["path"]
+
+        # _resolve_url edge cases
+        s.base_url = "https://api.example.test/v1?ver=1"
+        assert s._resolve_url("/users") == "https://api.example.test/v1/users"
+        assert s._resolve_url("//cdn.example.test/img.png") == "https://cdn.example.test/img.png"
+        assert s._resolve_url("?page=2") == "https://api.example.test/v1?page=2"
+
+    # 5. Mutually exclusive protocol flags rejected
+    with pytest.raises(ValueError):
+        Session(http1_only=True, http2_only=True)
+
+    # 6. files= BytesIO survives retry without exhaustion
+    _FLAKY_COUNTER["retry"] = 0
+    with Session(base_url=base, retries=2, retry_backoff=0.01) as s:
+        buf = io.BytesIO(b"payload-bytes-123")
+        r_up = s.post("/flaky_upload", files={"f": ("a.txt", buf, "text/plain")})
+        assert r_up.status_code == 200
+        assert "payload-bytes-123" in r_up.json()["body"]
+
+    # 7. MockTransport works in Session.gather() and AsyncSession.gather()
+    mt = http_tls.MockTransport(lambda req: {"status_code": 200, "json": {"u": req["url"], "m": req["method"]}})
+    with Session(base_url="https://mock.test", transport=mt) as ms:
+        g = ms.gather(["/a", {"method": "POST", "url": "/b"}])
+        assert [x.json() for x in g] == [
+            {"u": "https://mock.test/a", "m": "GET"},
+            {"u": "https://mock.test/b", "m": "POST"},
+        ]
+
+    async def _check_async_session_and_singleflight():
+        async with AsyncSession(base_url="https://mock.test", transport=mt) as ams:
+            assert ams.base_url == "https://mock.test"
+            ag = await ams.gather(["/x", "/y"], concurrency=2)
+            assert [x.json()["u"] for x in ag] == ["https://mock.test/x", "https://mock.test/y"]
+
+        # Singleflight waiter cancellation must NOT cancel or crash leader
+        coord = _SingleflightCoordinator()
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def leader_fn():
+            started.set()
+            await release.wait()
+            return {"cookies": [{"name": "cf_clearance", "value": "ok"}]}
+
+        t_leader = asyncio.create_task(coord.execute_async("https://sf.test", None, 10.0, 5.0, leader_fn))
+        await started.wait()
+        t_waiter = asyncio.create_task(coord.execute_async("https://sf.test", None, 10.0, 5.0, leader_fn))
+        await asyncio.sleep(0.02)
+        t_waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t_waiter
+        release.set()
+        res = await t_leader
+        assert res["cookies"][0]["value"] == "ok"
+
+    asyncio.run(_check_async_session_and_singleflight())
+
+    # 8. CLI rejects empty header name
+    with pytest.raises(ValueError):
+        _parse_headers([": empty"])
+
 

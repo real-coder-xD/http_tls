@@ -17,11 +17,16 @@ def _parse_headers(raw_headers: Sequence[str]) -> Dict[str, str]:
         if ":" not in item:
             raise ValueError(f"Invalid header '{item}': expected 'Name: Value'")
         k, _, v = item.partition(":")
-        out[k.strip()] = v.strip()
+        name = k.strip()
+        if not name:
+            raise ValueError(f"Invalid header '{item}': header name cannot be empty")
+        out[name] = v.strip()
     return out
 
 
 def _format_value(val: Any) -> str:
+    if val is None:
+        return ""
     if isinstance(val, (dict, list)):
         return _json.dumps(val, ensure_ascii=False, indent=2)
     return str(val)
@@ -45,17 +50,19 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--doh-url", default=None, help="Custom DoH endpoint URL")
     p.add_argument("-x", "--proxy", default=None, help="Proxy URL (http://, https://, socks5://, socks5h://)")
     p.add_argument("-H", "--header", action="append", default=[], help="Custom header 'Name: Value' (repeatable)")
-    p.add_argument("-d", "--data", default=None, help="Raw request body string")
-    p.add_argument("--json", dest="json_body", default=None, help="JSON request body string")
+    body_grp = p.add_mutually_exclusive_group()
+    body_grp.add_argument("-d", "--data", default=None, help="Raw request body string")
+    body_grp.add_argument("--json", dest="json_body", default=None, help="JSON request body string")
     p.add_argument("-t", "--timeout", type=float, default=30.0, help="Request timeout in seconds")
     p.add_argument("-k", "--insecure", action="store_true", help="Disable TLS certificate verification")
     p.add_argument("--info", action="store_true", help="Print response metadata (status, protocol, ECH, resumption, timing)")
-    p.add_argument("--find", default=None, help="Extract first match via Rust auto-routing ($.json / XPath / CSS3)")
-    p.add_argument("--find-all", default=None, help="Extract all matches via Rust auto-routing ($.json / XPath / CSS3)")
-    p.add_argument("--css", default=None, help="Extract matches via Rust HTML5 CSS3 selector")
-    p.add_argument("--xpath", default=None, help="Extract matches via native Rust XPath 1.0 expression")
-    p.add_argument("--json-path", default=None, help="Extract value via Rust serde_json json_path")
-    p.add_argument("--re", dest="regex", default=None, help="Extract matches via Rust linear-time DFA regex")
+    ext_grp = p.add_mutually_exclusive_group()
+    ext_grp.add_argument("--find", default=None, help="Extract first match via Rust auto-routing ($.json / XPath / CSS3)")
+    ext_grp.add_argument("--find-all", default=None, help="Extract all matches via Rust auto-routing ($.json / XPath / CSS3)")
+    ext_grp.add_argument("--css", default=None, help="Extract matches via Rust HTML5 CSS3 selector")
+    ext_grp.add_argument("--xpath", default=None, help="Extract matches via native Rust XPath 1.0 expression")
+    ext_grp.add_argument("--json-path", default=None, help="Extract value via Rust serde_json json_path")
+    ext_grp.add_argument("--re", dest="regex", default=None, help="Extract matches via Rust linear-time DFA regex")
     p.add_argument("--presets", action="store_true", help="List all verified native browser presets and exit")
     p.add_argument("--version", action="version", version=f"http-tls {http_tls.__version__}")
     return p

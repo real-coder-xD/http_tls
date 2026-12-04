@@ -2,6 +2,24 @@
 
 All notable changes to `http_tls` are documented in this file.
 
+## [1.4.1] - 2026-12-05
+
+### Full-Stack Bugfix & Hardening Audit (Rust Core, BoringSSL FFI, Extraction Engine & Python Layer)
+- **BoringSSL QUIC / ECH Safety & Hardening (`src/quic_boring.rs`, `src/tcp_ech.rs`, `src/h3_transport.rs`):**
+  - Eliminated `&T -> &mut T` aliasing UB in `BoringQuicState` across BoringSSL callbacks via `NonNull<BoringQuicState>`, added `CRYPTO_EX_free` keylog destructors (preventing UAF on `SSL_CTX`), cleared stale BoringSSL error queues before `SSL_get_error`, added null-pointer guards on QUIC secret callbacks, and enforced release-mode AEAD seal checks.
+  - Bounded TLS certificate decompression (Brotli/Zlib/Zstd) to prevent zip-bomb OOM, skipped RFC 6066 §3 SNI on IP literals, and prevented `SSL_CTX_add_extra_chain_cert` leaks on failure.
+  - Enriched HTTP/3 pool keys and TLS session ticket keys with CA bundle, client identity, preset, `quic_options`, ECH config hash, and `resolve` overrides; replaced full H3 pool drain with single-entry LRU eviction; restricted H3 retry paths to idempotent methods / pre-send failures; fixed multi-member gzip + stacked `Content-Encoding` decompression with 256 MiB cap and streaming raw-deflate fallback.
+  - Preserved `HEAD` on `303`, cleared `ech_config_list` on cross-host redirects, prevented cleartext SNI fallback when explicit `ech_config_list` is supplied, filtered forbidden H2/H3 headers, and wrapped streaming `recv_data()` in timeouts.
+- **DoH, SOCKS5, WebSockets, C-ABI & Session Core (`src/doh.rs`, `src/socks5_udp.rs`, `src/ws.rs`, `src/lib.rs`, `src/ffi.rs`, `src/options.rs`, `src/presets.rs`):**
+  - Replaced hand-rolled DoH JSON slicing with `serde_json` RR-type-filtered parsing and true minimum TTL; fixed IPv6 SOCKS5 proxy host resolution and auth/reply byte validation; eliminated `tokio::sync::Notify` lost-wakeup races in `ws.rs` and `ffi.rs` (`capi_stream_read`/`capi_ws_recv`).
+  - Isolated per-request `cookies=` from mutating the shared session `Jar` (preventing cross-request leaks and `gather()` races); added dedicated clean DoH client for ECH discovery (no auth/cookie/mTLS leakage); implemented `Drop for NativeSession`; rejected mutually exclusive protocol flags; fixed IPv6 cookie URLs, multipart header sanitization, strict HTTP/2 integer range validation, checked Akamai window addition, and `is_verified_preset` validation.
+- **HTML5 CSS3 / XPath / JSONPath Extraction (`src/extract.rs`):**
+  - Fixed UTF-8 char-boundary panic, 0-arg calls, and balanced-paren checks in `strip_func_call`; fixed `//@attr` & `//axis::...`, left-to-right XPath arithmetic, numeric `=`/`!=` comparisons, absolute subpaths inside predicates (`count(//li)`), quote/bracket-aware CSS pseudo splitting, JSONPath `isize::MIN` overflow, missing-property `!=`, exact 64-bit integer comparisons, `$..*`, and recursion depth caps.
+- **Python Layer & Solvers (`python/http_tls/`):**
+  - Rewrote `CaseInsensitiveDict` as a full `MutableMapping`; fixed `DigestAuth` (`SHA-512-256`, quoted multi-challenge parsing, `nc` reset on nonce change, `qop=auth-int`); fixed `Cookies` (`pop`/`popitem`/`setdefault`/`list_records` and expired jar sync); fixed `Response` (`ok == True`, `encoding` setter re-decoding, CRLF `iter_lines`, quote/angle-aware `links`, `Alt-Svc` `ma=` expiry).
+  - Pre-normalized `files=` once before retries/DigestAuth; fixed `head(follow_redirects=True)`, `Session.gather()` with `MockTransport`/hooks/fetch headers, `AsyncSession.gather()` & forwarded properties, multi-value `params`, and `_resolve_url` edge cases.
+  - Hardened `_SingleflightCoordinator` against waiter cancellation crashing leaders, fixed `BestDriverSolver(keep_warm=True)` loop affinity and `PlaywrightSolver(keep_warm=True)` greenlet thread-affinity + direct/proxied warm browser separation, and prevented real-IP leaks in CDP proxy context creation.
+
 ## [1.4.0] - 2026-11-27
 
 ### HTTP/3 `SETTINGS` GREASE, `quic_options` API & Full Akamai HTTP/2 Parity on TCP Real ECH

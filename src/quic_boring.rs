@@ -20,7 +20,7 @@ use std::ffi::{CStr, CString};
 use std::fs::OpenOptions;
 use std::io::{Cursor, Read, Write};
 use std::net::IpAddr;
-use std::os::raw::{c_char, c_int, c_uint, c_void};
+use std::os::raw::{c_char, c_int, c_long, c_uint, c_void};
 use std::ptr::{self, NonNull};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -57,11 +57,44 @@ fn ex_data_idx() -> c_int {
     })
 }
 
+unsafe extern "C" fn free_keylog_cstring(
+    _parent: *mut c_void,
+    ptr: *mut c_void,
+    _ad: *mut ffi::CRYPTO_EX_DATA,
+    _index: c_int,
+    _argl: c_long,
+    _argp: *mut c_void,
+) {
+    if !ptr.is_null() {
+        drop(CString::from_raw(ptr as *mut c_char));
+    }
+}
+
 pub(crate) fn keylog_ex_data_idx() -> c_int {
     static IDX: OnceLock<c_int> = OnceLock::new();
     *IDX.get_or_init(|| unsafe {
-        ffi::SSL_CTX_get_ex_new_index(0, ptr::null_mut(), ptr::null_mut(), None, None)
+        ffi::SSL_CTX_get_ex_new_index(
+            0,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            None,
+            Some(free_keylog_cstring),
+        )
     })
+}
+
+/// Safely attach an owned keylog file path `CString` to `SSL_CTX` `ex_data`.
+/// BoringSSL frees it via `free_keylog_cstring` only when `SSL_CTX` itself is finally destroyed.
+pub(crate) unsafe fn attach_keylog_path(ctx: *mut ffi::SSL_CTX, path: &str) {
+    if let Ok(c_kl) = CString::new(path) {
+        let raw = c_kl.into_raw();
+        if ffi::SSL_CTX_set_ex_data(ctx, keylog_ex_data_idx(), raw as *mut c_void) == 1 {
+            ffi::SSL_CTX_set_keylog_callback(ctx, Some(keylog_cb));
+        } else {
+            drop(CString::from_raw(raw));
+            ffi::ERR_clear_error();
+        }
+    }
 }
 
 fn level_index(level: ffi::ssl_encryption_level_t) -> usize {
@@ -134,6 +167,7 @@ impl crypto::HmacKey for BoringHmacKey {
 fn last_boring_error() -> String {
     unsafe {
         let code = ffi::ERR_get_error();
+        ffi::ERR_clear_error();
         if code == 0 {
             return "BoringSSL handshake error".to_string();
         }
@@ -147,6 +181,7 @@ fn last_boring_error() -> String {
 
 // ---------------------------------------------------------------------------
 // RFC 8879 Certificate Decompression Callbacks (Brotli, Zlib, Zstd)
+// Bounded with Read::take(uncompressed_len + 1) to prevent zip-bomb OOM attacks.
 // ---------------------------------------------------------------------------
 pub(crate) unsafe extern "C" fn cert_decompress_brotli(
     _ssl: *mut ffi::SSL,
@@ -159,8 +194,8 @@ pub(crate) unsafe extern "C" fn cert_decompress_brotli(
         return 0;
     }
     let input = std::slice::from_raw_parts(in_ptr, in_len);
-    let mut dec = brotli::Decompressor::new(input, 4096);
-    let mut decoded = Vec::with_capacity(uncompressed_len);
+    let mut dec = brotli::Decompressor::new(input, 4096).take((uncompressed_len as u64) + 1);
+    let mut decoded = Vec::with_capacity(uncompressed_len.min(65_536));
     if dec.read_to_end(&mut decoded).is_err() || decoded.len() != uncompressed_len {
         return 0;
     }
@@ -183,8 +218,8 @@ pub(crate) unsafe extern "C" fn cert_decompress_zlib(
         return 0;
     }
     let input = std::slice::from_raw_parts(in_ptr, in_len);
-    let mut dec = flate2::read::ZlibDecoder::new(input);
-    let mut decoded = Vec::with_capacity(uncompressed_len);
+    let mut dec = flate2::read::ZlibDecoder::new(input).take((uncompressed_len as u64) + 1);
+    let mut decoded = Vec::with_capacity(uncompressed_len.min(65_536));
     if dec.read_to_end(&mut decoded).is_err() || decoded.len() != uncompressed_len {
         return 0;
     }
@@ -207,10 +242,14 @@ pub(crate) unsafe extern "C" fn cert_decompress_zstd(
         return 0;
     }
     let input = std::slice::from_raw_parts(in_ptr, in_len);
-    let decoded = match zstd::stream::decode_all(input) {
-        Ok(d) if d.len() == uncompressed_len => d,
-        _ => return 0,
+    let Ok(decoder) = zstd::stream::read::Decoder::new(input) else {
+        return 0;
     };
+    let mut dec = decoder.take((uncompressed_len as u64) + 1);
+    let mut decoded = Vec::with_capacity(uncompressed_len.min(65_536));
+    if dec.read_to_end(&mut decoded).is_err() || decoded.len() != uncompressed_len {
+        return 0;
+    }
     let buf = ffi::CRYPTO_BUFFER_new(decoded.as_ptr(), decoded.len(), ptr::null_mut());
     if buf.is_null() {
         return 0;
@@ -359,7 +398,7 @@ impl BoringPacketKey {
         hkdf_expand_label(cipher, secret, b"quic iv", &mut iv);
 
         let mut ctx: Box<ffi::EVP_AEAD_CTX> = Box::new(unsafe { std::mem::zeroed() });
-        unsafe {
+        let init_ok = unsafe {
             ffi::EVP_AEAD_CTX_init(
                 &mut *ctx,
                 cipher.aead(),
@@ -367,8 +406,9 @@ impl BoringPacketKey {
                 key.len(),
                 16,
                 ptr::null_mut(),
-            );
-        }
+            )
+        };
+        assert_eq!(init_ok, 1, "BoringSSL EVP_AEAD_CTX_init failed");
         Self { ctx, iv, cipher }
     }
 
@@ -405,8 +445,7 @@ impl PacketKey for BoringPacketKey {
                 header.as_ptr(),
                 header.len(),
             );
-            debug_assert_eq!(ok, 1);
-            debug_assert_eq!(tag_len, 16);
+            assert!(ok == 1 && tag_len == 16, "BoringSSL EVP_AEAD_CTX_seal_scatter failed");
         }
     }
 
@@ -634,6 +673,9 @@ unsafe extern "C" fn quic_set_read_secret(
     secret: *const u8,
     secret_len: usize,
 ) -> c_int {
+    if cipher.is_null() || secret.is_null() || secret_len == 0 {
+        return 0;
+    }
     let Some(st) = state_from_ssl(ssl) else {
         return 0;
     };
@@ -653,6 +695,9 @@ unsafe extern "C" fn quic_set_write_secret(
     secret: *const u8,
     secret_len: usize,
 ) -> c_int {
+    if cipher.is_null() || secret.is_null() || secret_len == 0 {
+        return 0;
+    }
     let Some(st) = state_from_ssl(ssl) else {
         return 0;
     };
@@ -718,7 +763,6 @@ pub struct BoringHandshakeData {
 // ---------------------------------------------------------------------------
 pub struct BoringQuicClientConfig {
     ctx: NonNull<ffi::SSL_CTX>,
-    keylog_path: Option<CString>,
     verify: bool,
     chrome_alps: bool,
     ech_grease: bool,
@@ -737,8 +781,6 @@ impl Drop for BoringQuicClientConfig {
         unsafe {
             ffi::SSL_CTX_free(self.ctx.as_ptr());
         }
-        // `keylog_path` drops after `SSL_CTX_free` so ex_data pointer stays valid until freed.
-        let _ = &self.keylog_path;
     }
 }
 
@@ -753,6 +795,7 @@ pub(crate) fn load_ca_certs_into_store(store: *mut ffi::X509_STORE, ca_bundle: O
                 ffi::X509_free(x509);
             }
         }
+        ffi::ERR_clear_error();
         // 2. Load optional user-provided CA bundle (PEM stack or DER)
         if let Some(raw) = ca_bundle {
             let bio = ffi::BIO_new_mem_buf(raw.as_ptr() as *const c_void, raw.len() as isize);
@@ -777,6 +820,7 @@ pub(crate) fn load_ca_certs_into_store(store: *mut ffi::X509_STORE, ca_bundle: O
                     ffi::X509_STORE_add_cert(store, x509);
                     ffi::X509_free(x509);
                 }
+                ffi::ERR_clear_error();
             }
         }
     }
@@ -805,7 +849,9 @@ pub(crate) fn load_client_identity(ctx: *mut ffi::SSL_CTX, cert_pem: &[u8], key_
             if extra.is_null() {
                 break;
             }
-            ffi::SSL_CTX_add_extra_chain_cert(ctx, extra);
+            if ffi::SSL_CTX_add_extra_chain_cert(ctx, extra) != 1 {
+                ffi::X509_free(extra);
+            }
         }
         ffi::BIO_free(cbio);
         ffi::ERR_clear_error();
@@ -823,6 +869,12 @@ pub(crate) fn load_client_identity(ctx: *mut ffi::SSL_CTX, cert_pem: &[u8], key_
         ffi::EVP_PKEY_free(pkey);
         if ok_key != 1 {
             return Err(format!("SSL_CTX_use_PrivateKey failed: {}", last_boring_error()));
+        }
+        if ffi::SSL_CTX_check_private_key(ctx) != 1 {
+            return Err(format!(
+                "Client certificate and private key do not match: {}",
+                last_boring_error()
+            ));
         }
     }
     Ok(())
@@ -871,8 +923,10 @@ impl BoringQuicClientConfig {
             };
             if let Ok(c_curves) = CString::new(curves) {
                 if ffi::SSL_CTX_set1_curves_list(ctx, c_curves.as_ptr()) != 1 {
+                    ffi::ERR_clear_error();
                     let fallback = CString::new("X25519:P-256:P-384").unwrap();
                     ffi::SSL_CTX_set1_curves_list(ctx, fallback.as_ptr());
+                    ffi::ERR_clear_error();
                 }
             }
 
@@ -921,28 +975,18 @@ impl BoringQuicClientConfig {
                 }
             }
 
-            // Optional SSLKEYLOGFILE support
-            let mut keylog_cstr: Option<CString> = None;
+            // Optional SSLKEYLOGFILE support (CString owned by BoringSSL SSL_CTX ex_data destructor)
             let want_env_kl = std::env::var("SSLKEYLOGFILE")
                 .map(|v| !v.trim().is_empty())
                 .unwrap_or(false);
             if let Some(kl) = keylog_file {
-                if let Ok(c_kl) = CString::new(kl) {
-                    ffi::SSL_CTX_set_ex_data(
-                        ctx,
-                        keylog_ex_data_idx(),
-                        c_kl.as_ptr() as *mut c_void,
-                    );
-                    ffi::SSL_CTX_set_keylog_callback(ctx, Some(keylog_cb));
-                    keylog_cstr = Some(c_kl);
-                }
+                attach_keylog_path(ctx, kl);
             } else if want_env_kl {
                 ffi::SSL_CTX_set_keylog_callback(ctx, Some(keylog_cb));
             }
 
             Ok(Self {
                 ctx: ctx_nn,
-                keylog_path: keylog_cstr,
                 verify,
                 chrome_alps: !is_firefox && !is_safari,
                 ech_grease: !is_safari,
@@ -977,15 +1021,31 @@ impl crypto::ClientConfig for BoringQuicClientConfig {
                 return Err(ConnectError::InvalidServerName(server_name.to_string()));
             };
 
-            let state = Box::new(BoringQuicState::new(
+            // Allocate heap state with raw mutable provenance (`NonNull`) rather than holding
+            // `Box<BoringQuicState>` across FFI callbacks (avoids `&T -> &mut T` and `noalias` UB).
+            let state_raw = Box::into_raw(Box::new(BoringQuicState::new(
                 Arc::clone(&self.ticket_cache),
                 self.ticket_key.clone(),
-            ));
-            let state_ptr = &*state as *const BoringQuicState as *mut c_void;
-            ffi::SSL_set_ex_data(ssl, ex_data_idx(), state_ptr);
+            )));
+            let state_nn = NonNull::new_unchecked(state_raw);
+            if ffi::SSL_set_ex_data(ssl, ex_data_idx(), state_raw as *mut c_void) != 1 {
+                ffi::SSL_free(ssl);
+                drop(Box::from_raw(state_raw));
+                ffi::ERR_clear_error();
+                return Err(ConnectError::InvalidServerName(server_name.to_string()));
+            }
 
             ffi::SSL_set_connect_state(ssl);
-            ffi::SSL_set_tlsext_host_name(ssl, c_sni.as_ptr());
+            // RFC 6066 §3: IP literals must not be sent in TLS SNI extension.
+            if IpAddr::from_str(server_name).is_err()
+                && ffi::SSL_set_tlsext_host_name(ssl, c_sni.as_ptr()) != 1
+            {
+                ffi::SSL_set_ex_data(ssl, ex_data_idx(), ptr::null_mut());
+                ffi::SSL_free(ssl);
+                drop(Box::from_raw(state_raw));
+                ffi::ERR_clear_error();
+                return Err(ConnectError::InvalidServerName(server_name.to_string()));
+            }
 
             // Attach cached TLS 1.3 session ticket for QUIC session resumption when available
             let cached_ticket = self
@@ -1003,15 +1063,19 @@ impl crypto::ClientConfig for BoringQuicClientConfig {
                 if !sess.is_null() {
                     ffi::SSL_set_session(ssl, sess);
                     ffi::SSL_SESSION_free(sess);
+                } else {
+                    ffi::ERR_clear_error();
                 }
             }
 
             let mut real_ech_set = false;
             if let Some(ref ech_list) = self.ech_config_list {
-                if !ech_list.is_empty()
-                    && ffi::SSL_set1_ech_config_list(ssl, ech_list.as_ptr(), ech_list.len()) == 1
-                {
-                    real_ech_set = true;
+                if !ech_list.is_empty() {
+                    if ffi::SSL_set1_ech_config_list(ssl, ech_list.as_ptr(), ech_list.len()) == 1 {
+                        real_ech_set = true;
+                    } else {
+                        ffi::ERR_clear_error();
+                    }
                 }
             }
             if !real_ech_set && self.ech_grease {
@@ -1034,14 +1098,18 @@ impl crypto::ClientConfig for BoringQuicClientConfig {
             }
 
             if ffi::SSL_set_quic_transport_params(ssl, params_bytes.as_ptr(), params_bytes.len()) != 1 {
+                ffi::SSL_set_ex_data(ssl, ex_data_idx(), ptr::null_mut());
                 ffi::SSL_free(ssl);
+                drop(Box::from_raw(state_raw));
+                ffi::ERR_clear_error();
                 return Err(ConnectError::InvalidServerName(server_name.to_string()));
             }
+            ffi::ERR_clear_error();
 
             Ok(Box::new(BoringQuicSession {
                 _cfg: self,
                 ssl: ssl_nn,
-                state,
+                state: state_nn,
                 handshake_started: false,
                 got_handshake_data: false,
                 current_level: ffi::ssl_encryption_level_t::ssl_encryption_initial,
@@ -1057,7 +1125,7 @@ impl crypto::ClientConfig for BoringQuicClientConfig {
 pub struct BoringQuicSession {
     _cfg: Arc<BoringQuicClientConfig>,
     ssl: NonNull<ffi::SSL>,
-    state: Box<BoringQuicState>,
+    state: NonNull<BoringQuicState>,
     handshake_started: bool,
     got_handshake_data: bool,
     current_level: ffi::ssl_encryption_level_t,
@@ -1074,6 +1142,7 @@ impl Drop for BoringQuicSession {
         unsafe {
             ffi::SSL_set_ex_data(self.ssl.as_ptr(), ex_data_idx(), ptr::null_mut());
             ffi::SSL_free(self.ssl.as_ptr());
+            drop(Box::from_raw(self.state.as_ptr()));
         }
     }
 }
@@ -1094,12 +1163,14 @@ impl BoringQuicSession {
 
     fn drive_handshake(&mut self) -> Result<(), TransportError> {
         unsafe {
+            ffi::ERR_clear_error();
             let ret = if ffi::SSL_is_init_finished(self.ssl.as_ptr()) == 1 {
                 ffi::SSL_process_quic_post_handshake(self.ssl.as_ptr())
             } else {
                 ffi::SSL_do_handshake(self.ssl.as_ptr())
             };
-            if let Some(alert) = self.state.alert.take() {
+            // Only dereference `self.state` after the BoringSSL C call has returned.
+            if let Some(alert) = (*self.state.as_ptr()).alert.take() {
                 self.capture_ech_retry_configs();
                 return Err(TransportError {
                     code: TransportErrorCode::crypto(alert),
@@ -1258,8 +1329,11 @@ impl crypto::Session for BoringQuicSession {
         }
 
         let cur_idx = level_index(self.current_level);
-        if !self.state.write_bufs[cur_idx].is_empty() {
-            buf.append(&mut self.state.write_bufs[cur_idx]);
+        unsafe {
+            let st = &mut *self.state.as_ptr();
+            if !st.write_bufs[cur_idx].is_empty() {
+                buf.append(&mut st.write_bufs[cur_idx]);
+            }
         }
 
         let next_level = match self.current_level {
@@ -1273,10 +1347,18 @@ impl crypto::Session for BoringQuicSession {
         };
         let next_idx = level_index(next_level);
 
-        if self.state.read_secrets[next_idx].is_some() && self.state.write_secrets[next_idx].is_some()
-        {
-            let (rcipher, rsec) = self.state.read_secrets[next_idx].take().unwrap();
-            let (wcipher, wsec) = self.state.write_secrets[next_idx].take().unwrap();
+        let pair = unsafe {
+            let st = &mut *self.state.as_ptr();
+            if st.read_secrets[next_idx].is_some() && st.write_secrets[next_idx].is_some() {
+                Some((
+                    st.read_secrets[next_idx].take().unwrap(),
+                    st.write_secrets[next_idx].take().unwrap(),
+                ))
+            } else {
+                None
+            }
+        };
+        if let Some(((rcipher, rsec), (wcipher, wsec))) = pair {
             let keys = Keys {
                 header: KeyPair {
                     local: Box::new(BoringHeaderKey::from_secret(wcipher, &wsec)),

@@ -47,32 +47,41 @@ pub fn decode_base64_ech(input: &str) -> Option<Vec<u8>> {
 
 /// Extract `(ech_config_list_bytes, ttl_secs)` from a DoH JSON Type 65 (`HTTPS`) response.
 pub fn extract_ech_from_doh_json(body: &str) -> Option<(Vec<u8>, u64)> {
-    let mut ttl_secs: u64 = 300;
-    if let Some(ttl_pos) = body.find("\"TTL\":") {
-        let rest = body[ttl_pos + 6..].trim_start();
-        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if let Ok(parsed) = digits.parse::<u64>() {
-            ttl_secs = parsed.clamp(30, 3600);
-        }
-    }
-    let mut search_from = 0;
-    while let Some(rel) = body[search_from..].find("ech=") {
-        let start = search_from + rel + 4;
-        let rest = &body[start..];
-        let trimmed = rest
-            .strip_prefix("\\\"")
-            .or_else(|| rest.strip_prefix('"'))
-            .unwrap_or(rest);
-        let b64: String = trimmed
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '-' | '_'))
-            .collect();
-        if b64.len() >= 16 {
-            if let Some(decoded) = decode_base64_ech(&b64) {
-                return Some((decoded, ttl_secs));
+    let parsed: serde_json::Value = serde_json::from_str(body).ok()?;
+    let answers = parsed.get("Answer")?.as_array()?;
+    for rec in answers {
+        // Type 65 = HTTPS (SVCB) record; accept when type is 65 or omitted
+        if let Some(rr_type) = rec.get("type").and_then(|v| v.as_u64()) {
+            if rr_type != 65 {
+                continue;
             }
         }
-        search_from = start;
+        let ttl_secs = rec
+            .get("TTL")
+            .and_then(|v| v.as_u64())
+            .map(|t| t.clamp(30, 3600))
+            .unwrap_or(300);
+        let Some(data) = rec.get("data").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let mut search_from = 0;
+        while let Some(rel) = data[search_from..].find("ech=") {
+            let start = search_from + rel + 4;
+            let rest = &data[start..];
+            let trimmed = rest.strip_prefix('"').unwrap_or(rest);
+            let b64: String = trimmed
+                .chars()
+                .take_while(|c| {
+                    c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '-' | '_')
+                })
+                .collect();
+            if b64.len() >= 16 {
+                if let Some(decoded) = decode_base64_ech(&b64) {
+                    return Some((decoded, ttl_secs));
+                }
+            }
+            search_from = start;
+        }
     }
     None
 }
@@ -80,43 +89,38 @@ pub fn extract_ech_from_doh_json(body: &str) -> Option<(Vec<u8>, u64)> {
 /// Extract `(ips, min_ttl)` from a DoH JSON `A` (type 1) or `AAAA` (type 28) response.
 fn extract_ips_from_doh_json(body: &str) -> (Vec<IpAddr>, u64) {
     let mut ips = Vec::new();
-    let mut min_ttl: u64 = 300;
+    let mut min_ttl: Option<u64> = None;
 
-    let after_answer = match body.find("\"Answer\"") {
-        Some(pos) => &body[pos..],
-        None => return (ips, min_ttl),
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(body) else {
+        return (ips, 300);
     };
-    let answer_slice = match (after_answer.find('['), after_answer.find(']')) {
-        (Some(l), Some(r)) if r > l => &after_answer[l..=r],
-        _ => after_answer,
+    let Some(answers) = parsed.get("Answer").and_then(|v| v.as_array()) else {
+        return (ips, 300);
     };
 
-    if let Some(ttl_pos) = answer_slice.find("\"TTL\":") {
-        let rest = answer_slice[ttl_pos + 6..].trim_start();
-        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if let Ok(parsed) = digits.parse::<u64>() {
-            min_ttl = parsed.clamp(30, 3600);
+    for rec in answers {
+        if let Some(rr_type) = rec.get("type").and_then(|v| v.as_u64()) {
+            if rr_type != 1 && rr_type != 28 {
+                continue;
+            }
         }
-    }
-
-    let mut search_from = 0;
-    while let Some(rel) = answer_slice[search_from..].find("\"data\":") {
-        let start = search_from + rel + 7;
-        let rest = answer_slice[start..].trim_start();
-        if let Some(after_q) = rest.strip_prefix('"') {
-            if let Some(end_q) = after_q.find('"') {
-                let candidate = after_q[..end_q].trim();
-                if let Ok(ip) = IpAddr::from_str(candidate) {
-                    if !ips.contains(&ip) {
-                        ips.push(ip);
-                    }
+        if let Some(candidate) = rec.get("data").and_then(|v| v.as_str()) {
+            if let Ok(ip) = IpAddr::from_str(candidate.trim()) {
+                if !ips.contains(&ip) {
+                    ips.push(ip);
+                }
+                if let Some(ttl) = rec.get("TTL").and_then(|v| v.as_u64()) {
+                    let clamped = ttl.clamp(30, 3600);
+                    min_ttl = Some(match min_ttl {
+                        Some(cur) => cur.min(clamped),
+                        None => clamped,
+                    });
                 }
             }
         }
-        search_from = start;
     }
 
-    (ips, min_ttl)
+    (ips, min_ttl.unwrap_or(300))
 }
 
 pub async fn fetch_ech_config_list(

@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
-from concurrent.futures import Future as _ConcurrentFuture
+from concurrent.futures import Future as _ConcurrentFuture, ThreadPoolExecutor as _ThreadPoolExecutor
 import json as _json
 import re
 import threading
@@ -33,12 +33,15 @@ from urllib.parse import urlparse
 
 DEFAULT_CLEARANCE_COOKIES: Tuple[str, ...] = (
     "cf_clearance",
-    "__cf_bm",
+    "_vcrcs",
+    "_abck",
     "__ddg1_",
     "__ddg2_",
+    "__ddgid_",
     "datadome",
     "_px3",
     "_pxhd",
+    "_pxvid",
     "reese84",
     "incap_ses_",
     "visid_incap_",
@@ -114,7 +117,12 @@ _CLIENT_HINTS_JS = """
 def _has_clearance(cookies: Sequence[Any], names: Iterable[str]) -> bool:
     prefixes = tuple(n.lower() for n in names)
     for c in cookies:
-        cname = str(c.get("name", "") if isinstance(c, dict) else "").lower()
+        if not isinstance(c, dict):
+            continue
+        cname = str(c.get("name", "")).lower()
+        cval = str(c.get("value", "")).strip()
+        if not cval:
+            continue
         if any(cname == p or cname.startswith(p) for p in prefixes):
             return True
     return False
@@ -265,16 +273,19 @@ class _SingleflightCoordinator:
 
         try:
             result = fn()
+            cacheable = bool(result.pop("_cacheable", True))
             with self._lock:
-                if ttl > 0 and result.get("cookies"):
+                if ttl > 0 and cacheable and result.get("cookies"):
                     self._cache[key] = (_time.monotonic(), dict(result))
                 self._inflight.pop(key, None)
-            leader_fut.set_result(result)
+            if not leader_fut.done():
+                leader_fut.set_result(result)
             return dict(result)
         except BaseException as exc:
             with self._lock:
                 self._inflight.pop(key, None)
-            leader_fut.set_exception(exc)
+            if not leader_fut.done():
+                leader_fut.set_exception(exc)
             raise
 
     async def execute_async(
@@ -304,22 +315,42 @@ class _SingleflightCoordinator:
                 is_leader = False
 
         if not is_leader:
-            wrapped = asyncio.wrap_future(leader_fut)
-            res = await asyncio.wait_for(wrapped, timeout=timeout + 15.0)
+            # Isolate each waiter in its own asyncio.Future so waiter timeout/cancellation never cancels leader_fut.
+            loop = asyncio.get_running_loop()
+            waiter_fut: asyncio.Future[Dict[str, Any]] = loop.create_future()
+
+            def _propagate(done_cf: _ConcurrentFuture[Dict[str, Any]]) -> None:
+                def _deliver() -> None:
+                    if waiter_fut.done():
+                        return
+                    try:
+                        waiter_fut.set_result(done_cf.result())
+                    except BaseException as exc:
+                        waiter_fut.set_exception(exc)
+                try:
+                    loop.call_soon_threadsafe(_deliver)
+                except RuntimeError:
+                    pass
+
+            leader_fut.add_done_callback(_propagate)
+            res = await asyncio.wait_for(waiter_fut, timeout=timeout + 15.0)
             return dict(res)
 
         try:
             result = await coro_fn()
+            cacheable = bool(result.pop("_cacheable", True))
             with self._lock:
-                if ttl > 0 and result.get("cookies"):
+                if ttl > 0 and cacheable and result.get("cookies"):
                     self._cache[key] = (_time.monotonic(), dict(result))
                 self._inflight.pop(key, None)
-            leader_fut.set_result(result)
+            if not leader_fut.done():
+                leader_fut.set_result(result)
             return dict(result)
         except BaseException as exc:
             with self._lock:
                 self._inflight.pop(key, None)
-            leader_fut.set_exception(exc)
+            if not leader_fut.done():
+                leader_fut.set_exception(exc)
             raise
 
 
@@ -370,8 +401,8 @@ def infer_impersonate_from_user_agent(ua: str) -> Optional[str]:
             146, 147, 148, 149,
         )
         best = min(supported_chr, key=lambda x: (abs(x - min(ver, 149)), -x))
-        if is_mac and best == 149:
-            return "chrome_149_macos"
+        if is_mac:
+            return f"chrome_{best}_macos"
         return f"chrome_{best}"
 
     m_saf = re.search(r"version/(\d+)(?:\.(\d+))?", low)
@@ -463,34 +494,49 @@ def _try_click_turnstile_playwright(page: Any) -> bool:
 async def _open_isolated_cdp_proxy_context(browser: Any, url: str, proxy_server: Optional[str]) -> Tuple[Any, Optional[str]]:
     """Allocate an isolated CDP `BrowserContext` with its own `proxyServer` when supported by the warm browser.
 
-    Falls back cleanly to `browser.get(url, new_tab=True)` if `Target.createBrowserContext` is unavailable.
+    Never silently falls back to an unproxied tab when `proxy_server` was explicitly requested (avoids real-IP leak).
     """
     if not proxy_server or _proxy_has_auth(proxy_server):
         tab = await browser.get(url, new_tab=True, wait_until="domcontentloaded")
         return tab, None
+    ctx_id: Optional[str] = None
+    main_tab = await browser.main_tab()
     try:
-        main_tab = await browser.main_tab()
         ctx_res = await main_tab.send(
             "Target.createBrowserContext",
             {"disposeOnDetach": True, "proxyServer": proxy_server},
         )
-        ctx_id = ctx_res.get("browserContextId") if isinstance(ctx_res, dict) else None
-        if ctx_id:
-            await main_tab.send(
-                "Target.createTarget",
-                {"url": url, "browserContextId": ctx_id},
-            )
-            for candidate in reversed(await browser.tabs()):
-                try:
-                    cur = await candidate.url()
-                    if url in cur or cur != "about:blank":
-                        return candidate, str(ctx_id)
-                except Exception:
-                    continue
+        raw_ctx = ctx_res.get("browserContextId") if isinstance(ctx_res, dict) else None
+        if not raw_ctx:
+            raise RuntimeError("CDP Target.createBrowserContext did not return browserContextId")
+        ctx_id = str(raw_ctx)
+        tgt_res = await main_tab.send(
+            "Target.createTarget",
+            {"url": url, "browserContextId": ctx_id},
+        )
+        target_id = tgt_res.get("targetId") if isinstance(tgt_res, dict) else None
+        tabs = list(reversed(await browser.tabs()))
+        if target_id:
+            for candidate in tabs:
+                cand_tid = getattr(candidate, "target_id", None) or getattr(candidate, "targetId", None)
+                if cand_tid == target_id:
+                    return candidate, ctx_id
+        norm_url = url.rstrip("/")
+        for candidate in tabs:
+            try:
+                cur = str(await candidate.url() or "")
+                if cur == url or cur.rstrip("/") == norm_url:
+                    return candidate, ctx_id
+            except Exception:
+                continue
+        raise RuntimeError(f"Could not locate isolated CDP target for proxy {proxy_server}")
     except Exception:
-        pass
-    tab = await browser.get(url, new_tab=True, wait_until="domcontentloaded")
-    return tab, None
+        if ctx_id is not None:
+            try:
+                await main_tab.send("Target.disposeBrowserContext", {"browserContextId": ctx_id})
+            except Exception:
+                pass
+        raise
 
 
 class BestDriverSolver:
@@ -538,12 +584,14 @@ class BestDriverSolver:
         deadline = _time.monotonic() + self.timeout
         cookies: Sequence[Any] = []
         last_click = 0.0
+        solved = False
         while _time.monotonic() < deadline:
             cookies = await tab.get_cookies([url])
             title = (await tab.title() or "").strip().lower()
             if _has_clearance(cookies, self.wait_cookies) and not any(
                 m in title for m in _CHALLENGE_TITLE_MARKERS
             ):
+                solved = True
                 break
             now = _time.monotonic()
             if self.click_turnstile and (now - last_click) >= 1.5:
@@ -573,6 +621,7 @@ class BestDriverSolver:
             "headers": ch_headers,
             "impersonate": inferred,
             "proxy": eff_proxy,
+            "_cacheable": solved,
         }
 
     async def _get_or_create_warm_browser(self, best_driver_mod: Any, eff_proxy: Optional[str]) -> Tuple[Any, bool]:
@@ -666,12 +715,20 @@ class BestDriverSolver:
 
     def __call__(self, url: str, resp: Any = None) -> Dict[str, Any]:
         """Synchronously solve a JS/WAF challenge, safe even inside a running asyncio event loop."""
+        if self.keep_warm:
+            # Warm browsers bind to the loop that spawned them; always use the persistent background loop.
+            return _BG_RUNNER.run_sync(self.asolve(url, resp), timeout=self.timeout + 15.0)
         return run_coroutine_sync(self.asolve(url, resp), timeout=self.timeout + 15.0)
 
     async def aclose(self) -> None:
         """Close all warm browser instances when `keep_warm=True` was used."""
-        browsers = list(self._warm_browsers.values())
-        self._warm_browsers.clear()
+        if self._warm_lock is not None:
+            async with self._warm_lock:
+                browsers = list(self._warm_browsers.values())
+                self._warm_browsers.clear()
+        else:
+            browsers = list(self._warm_browsers.values())
+            self._warm_browsers.clear()
         for b in browsers:
             try:
                 await b.stop()
@@ -680,7 +737,10 @@ class BestDriverSolver:
 
     def close(self) -> None:
         if self._warm_browsers:
-            run_coroutine_sync(self._close_coro(), timeout=10.0)
+            if self.keep_warm:
+                _BG_RUNNER.run_sync(self._close_coro(), timeout=10.0)
+            else:
+                run_coroutine_sync(self._close_coro(), timeout=10.0)
 
     async def _close_coro(self) -> Dict[str, Any]:
         await self.aclose()
@@ -730,9 +790,11 @@ class PlaywrightSolver:
         self.cache_ttl = float(cache_ttl)
         self.click_turnstile = click_turnstile
         self._warm_lock = threading.Lock()
+        self._warm_executor: Optional[_ThreadPoolExecutor] = None
         self._pw_ctx_mgr: Any = None
         self._pw: Any = None
-        self._warm_browser: Any = None
+        self._warm_browser_direct: Any = None
+        self._warm_browser_proxied: Any = None
 
     def _solve_in_browser(self, browser: Any, url: str, eff_proxy: Optional[str]) -> Dict[str, Any]:
         ctx_kw: Dict[str, Any] = {}
@@ -745,12 +807,14 @@ class PlaywrightSolver:
             page.goto(url, wait_until="domcontentloaded", timeout=int(self.timeout * 1000))
             cookies: Sequence[Any] = []
             last_click = 0.0
+            solved = False
             while _time.monotonic() < deadline:
                 cookies = ctx.cookies([url])
                 title = (page.title() or "").strip().lower()
                 if _has_clearance(cookies, self.wait_cookies) and not any(
                     m in title for m in _CHALLENGE_TITLE_MARKERS
                 ):
+                    solved = True
                     break
                 now = _time.monotonic()
                 if self.click_turnstile and (now - last_click) >= 1.5:
@@ -779,6 +843,7 @@ class PlaywrightSolver:
                 "headers": ch_headers,
                 "impersonate": infer_impersonate_from_user_agent(ua_str or ""),
                 "proxy": eff_proxy,
+                "_cacheable": solved,
             }
         finally:
             try:
@@ -786,22 +851,47 @@ class PlaywrightSolver:
             except Exception:
                 pass
 
-    def _ensure_warm_browser(self, sync_playwright_fn: Any) -> Any:
-        if self._warm_browser is not None:
-            connected = getattr(self._warm_browser, "is_connected", None)
+    def _ensure_warm_browser_on_worker(self, sync_playwright_fn: Any, need_proxy: bool) -> Any:
+        if self._pw is None:
+            self._pw_ctx_mgr = sync_playwright_fn()
+            self._pw = self._pw_ctx_mgr.start()
+        existing = self._warm_browser_proxied if need_proxy else self._warm_browser_direct
+        if existing is not None:
+            connected = getattr(existing, "is_connected", None)
             if not callable(connected) or connected():
-                return self._warm_browser
-        self.close()
-        self._pw_ctx_mgr = sync_playwright_fn()
-        self._pw = self._pw_ctx_mgr.start()
+                return existing
         launcher = getattr(self._pw, self.browser_type)
-        # Enable per-context proxy routing on Chromium by providing a placeholder default proxy
-        launch_kw: Dict[str, Any] = {
-            "headless": self.headless,
-            "proxy": {"server": "http://per-context"},
-        }
-        self._warm_browser = launcher.launch(**launch_kw)
-        return self._warm_browser
+        launch_kw: Dict[str, Any] = {"headless": self.headless}
+        if need_proxy:
+            # Enable per-context proxy routing on Chromium only for the proxied warm browser
+            launch_kw["proxy"] = {"server": "http://per-context"}
+        browser = launcher.launch(**launch_kw)
+        if need_proxy:
+            self._warm_browser_proxied = browser
+        else:
+            self._warm_browser_direct = browser
+        return browser
+
+    def _solve_warm_on_worker(self, sync_playwright_fn: Any, url: str, eff_proxy: Optional[str]) -> Dict[str, Any]:
+        browser = self._ensure_warm_browser_on_worker(sync_playwright_fn, need_proxy=bool(eff_proxy))
+        return self._solve_in_browser(browser, url, eff_proxy)
+
+    def _close_warm_on_worker(self) -> None:
+        for attr in ("_warm_browser_direct", "_warm_browser_proxied"):
+            b = getattr(self, attr)
+            if b is not None:
+                try:
+                    b.close()
+                except Exception:
+                    pass
+                setattr(self, attr, None)
+        if self._pw is not None:
+            try:
+                self._pw.stop()
+            except Exception:
+                pass
+            self._pw = None
+            self._pw_ctx_mgr = None
 
     def _solve_uncached(self, url: str, eff_proxy: Optional[str]) -> Dict[str, Any]:
         try:
@@ -812,9 +902,12 @@ class PlaywrightSolver:
             ) from exc
 
         if self.keep_warm:
+            # Playwright sync greenlets are strictly bound to one OS thread; route all warm ops via a 1-thread executor.
             with self._warm_lock:
-                browser = self._ensure_warm_browser(sync_playwright)
-                return self._solve_in_browser(browser, url, eff_proxy)
+                if self._warm_executor is None:
+                    self._warm_executor = _ThreadPoolExecutor(max_workers=1, thread_name_prefix="http_tls_pw")
+                fut = self._warm_executor.submit(self._solve_warm_on_worker, sync_playwright, url, eff_proxy)
+                return fut.result(timeout=self.timeout + 15.0)
 
         launch_kw: Dict[str, Any] = {"headless": self.headless}
         if eff_proxy:
@@ -840,19 +933,17 @@ class PlaywrightSolver:
 
     def close(self) -> None:
         """Close the warm Playwright browser and driver process if `keep_warm=True` was used."""
-        if self._warm_browser is not None:
-            try:
-                self._warm_browser.close()
-            except Exception:
-                pass
-            self._warm_browser = None
-        if self._pw is not None:
-            try:
-                self._pw.stop()
-            except Exception:
-                pass
-            self._pw = None
-            self._pw_ctx_mgr = None
+        with self._warm_lock:
+            exec_ref = self._warm_executor
+            self._warm_executor = None
+            if exec_ref is not None:
+                try:
+                    exec_ref.submit(self._close_warm_on_worker).result(timeout=10.0)
+                except Exception:
+                    pass
+                exec_ref.shutdown(wait=False)
+            else:
+                self._close_warm_on_worker()
 
     async def aclose(self) -> None:
         await asyncio.to_thread(self.close)
@@ -898,7 +989,11 @@ class FlareSolverrSolver:
 
         with Session(timeout=max(30.0, self.max_timeout_ms / 1000.0 + 5.0)) as helper:
             res = helper.post(self.endpoint, json=payload)
+            if res.status_code != 200:
+                raise RuntimeError(f"FlareSolverr HTTP {res.status_code}: {res.text[:200]}")
             data = _json.loads(res.text)
+            if data.get("status") != "ok":
+                raise RuntimeError(f"FlareSolverr error: {data.get('message') or data.get('status')}")
             sol = data.get("solution") or {}
             ua_str = sol.get("userAgent")
             return {

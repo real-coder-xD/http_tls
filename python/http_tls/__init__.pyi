@@ -22,6 +22,7 @@ from http_tls.status_codes import codes
 from http_tls.structures import CaseInsensitiveDict
 
 __version__: str
+models: Any
 requests: Any
 solvers: Any
 STABLE_PRESETS: Tuple[str, ...]
@@ -409,6 +410,8 @@ class Response:
     @property
     def ok(self) -> bool: ...
     @property
+    def apparent_encoding(self) -> str: ...
+    @property
     def is_success(self) -> bool: ...
     @property
     def is_informational(self) -> bool: ...
@@ -510,6 +513,7 @@ class Response:
     def __exit__(self, *exc: Any) -> None: ...
     async def __aenter__(self) -> "Response": ...
     async def __aexit__(self, *exc: Any) -> None: ...
+    def __bytes__(self) -> bytes: ...
 
 class WebSocket:
     status_code: int
@@ -681,9 +685,22 @@ class Session:
 
 class AsyncSession:
     impersonate: str
+    timeout: float
+    base_url: str
     headers: CaseInsensitiveDict
     cookies: Cookies
     params: Dict[str, Any]
+    proxies: Dict[str, str]
+    proxies_pool: List[str]
+    alt_svc_cache: Dict[str, Dict[str, str]]
+    har_entries: List[Dict[str, Any]]
+    event_hooks: Dict[str, List[Callable[..., Any]]]
+    auth: Any
+    verify: Union[bool, str]
+    retries: int
+    solver: Optional[Callable[[str, Response], Any]]
+    http3: bool
+    ech: bool
     mode: str
     _sync_session: Session
 
@@ -758,6 +775,7 @@ class AsyncSession:
     def export_har(self, path: Optional[str] = None) -> Dict[str, Any]: ...
     def clear_har(self) -> None: ...
     async def solve_challenge(self, url_or_resp: Union[str, Response]) -> bool: ...
+    async def gather(self, urls_or_specs: Sequence[Union[str, Dict[str, Any]]], concurrency: int = 50, **common_kwargs: Any) -> List[Response]: ...
     async def request(
         self,
         method: str,

@@ -45,7 +45,7 @@ pub(crate) struct RawHttp2Config {
 }
 
 /// Optional QUIC transport & HTTP/3 framing overrides (`quic_options`).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Hash, PartialEq, Eq)]
 pub(crate) struct QuicOptions {
     pub receive_window: Option<u32>,
     pub stream_receive_window: Option<u32>,
@@ -337,8 +337,12 @@ pub(crate) fn parse_http2_options_json(v: &Value) -> CoreResult<(Http2Options, R
     if let Some(x) = obj.get("adaptive_window").and_then(Value::as_bool) {
         b = b.adaptive_window(x);
     }
-    if let Some(n) = obj.get("max_send_buf_size").and_then(Value::as_u64) {
-        b = b.max_send_buf_size(n as usize);
+    if let Some(v) = obj.get("max_send_buf_size").filter(|v| !v.is_null()) {
+        let n = v
+            .as_u64()
+            .and_then(|x| usize::try_from(x).ok())
+            .ok_or_else(|| CoreError::value("max_send_buf_size must be a valid non-negative integer"))?;
+        b = b.max_send_buf_size(n);
     }
     if let Some(n) = obj.get("keep_alive_interval").and_then(Value::as_f64) {
         b = b.keep_alive_interval(safe_duration(n, 0.1, 86_400.0));
@@ -380,18 +384,41 @@ pub(crate) fn parse_http2_options_json(v: &Value) -> CoreResult<(Http2Options, R
         b = b.headers_pseudo_order(PseudoOrder::builder().extend(ids).build());
         raw.headers_pseudo_order = Some(raw_ids);
     }
-    if let Some(dep) = obj.get("headers_stream_dependency").and_then(Value::as_object) {
-        let dep_id = dep
+    if let Some(dep_val) = obj.get("headers_stream_dependency").filter(|v| !v.is_null()) {
+        let dep = dep_val.as_object().ok_or_else(|| {
+            CoreError::value("headers_stream_dependency must be a JSON object")
+        })?;
+        let dep_id = match dep
             .get("stream_id")
             .or_else(|| dep.get("dependency_id"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0) as u32;
-        let weight = dep.get("weight").and_then(Value::as_u64).unwrap_or(219) as u8;
-        let exclusive = dep.get("exclusive").and_then(Value::as_bool).unwrap_or(true);
+            .filter(|v| !v.is_null())
+        {
+            Some(v) => v
+                .as_u64()
+                .and_then(|x| u32::try_from(x).ok())
+                .ok_or_else(|| CoreError::value("headers_stream_dependency.stream_id out of u32 range"))?,
+            None => 0,
+        };
+        let weight = match dep.get("weight").filter(|v| !v.is_null()) {
+            Some(v) => v
+                .as_u64()
+                .and_then(|x| u8::try_from(x).ok())
+                .ok_or_else(|| CoreError::value("headers_stream_dependency.weight must be 0..=255"))?,
+            None => 219,
+        };
+        let exclusive = match dep.get("exclusive").filter(|v| !v.is_null()) {
+            Some(v) => v
+                .as_bool()
+                .ok_or_else(|| CoreError::value("headers_stream_dependency.exclusive must be a boolean"))?,
+            None => true,
+        };
         b = b.headers_stream_dependency(StreamDependency::new(StreamId::from(dep_id), weight, exclusive));
         raw.headers_stream_dependency = Some((dep_id, weight, exclusive));
     }
-    if let Some(arr) = obj.get("priorities").and_then(Value::as_array) {
+    if let Some(prios_val) = obj.get("priorities").filter(|v| !v.is_null()) {
+        let arr = prios_val
+            .as_array()
+            .ok_or_else(|| CoreError::value("priorities must be a JSON array"))?;
         let mut pb = Priorities::builder();
         let mut raw_prios = Vec::with_capacity(arr.len());
         for item in arr {
@@ -401,10 +428,28 @@ pub(crate) fn parse_http2_options_json(v: &Value) -> CoreResult<(Http2Options, R
             let sid = pd
                 .get("stream_id")
                 .and_then(Value::as_u64)
-                .ok_or_else(|| CoreError::value("priority entry requires 'stream_id'"))? as u32;
-            let dep_id = pd.get("dependency_id").and_then(Value::as_u64).unwrap_or(0) as u32;
-            let weight = pd.get("weight").and_then(Value::as_u64).unwrap_or(0) as u8;
-            let exclusive = pd.get("exclusive").and_then(Value::as_bool).unwrap_or(false);
+                .and_then(|x| u32::try_from(x).ok())
+                .ok_or_else(|| CoreError::value("priority entry requires valid u32 'stream_id'"))?;
+            let dep_id = match pd.get("dependency_id").filter(|v| !v.is_null()) {
+                Some(v) => v
+                    .as_u64()
+                    .and_then(|x| u32::try_from(x).ok())
+                    .ok_or_else(|| CoreError::value("priority.dependency_id out of u32 range"))?,
+                None => 0,
+            };
+            let weight = match pd.get("weight").filter(|v| !v.is_null()) {
+                Some(v) => v
+                    .as_u64()
+                    .and_then(|x| u8::try_from(x).ok())
+                    .ok_or_else(|| CoreError::value("priority.weight must be 0..=255"))?,
+                None => 0,
+            };
+            let exclusive = match pd.get("exclusive").filter(|v| !v.is_null()) {
+                Some(v) => v
+                    .as_bool()
+                    .ok_or_else(|| CoreError::value("priority.exclusive must be a boolean"))?,
+                None => false,
+            };
             pb = pb.push(Priority::new(
                 StreamId::from(sid),
                 StreamDependency::new(StreamId::from(dep_id), weight, exclusive),
@@ -668,9 +713,17 @@ pub(crate) fn parse_akamai_h2_to_http2_json(akamai_fp: &str) -> CoreResult<Map<S
         let win_update: u64 = win_trim
             .parse()
             .map_err(|_| CoreError::value(format!("Invalid Akamai window update '{win_trim}'")))?;
+        let conn_win = win_update
+            .checked_add(65535)
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or_else(|| {
+                CoreError::value(format!(
+                    "Akamai window update '{win_trim}' overflows u32 connection window"
+                ))
+            })?;
         opts.insert(
             "initial_connection_window_size".to_string(),
-            Value::from(win_update + 65535),
+            Value::from(conn_win),
         );
     }
 

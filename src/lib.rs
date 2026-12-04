@@ -221,17 +221,10 @@ fn collect_headers(h: &HeaderMap) -> HashMap<String, String> {
     out
 }
 
-pub(crate) fn collect_cookies(jar: &Jar, uri_str: &str, h: &HeaderMap) -> HashMap<String, String> {
+pub(crate) fn collect_cookies(jar: &Jar, uri_str: &str, _h: &HeaderMap) -> HashMap<String, String> {
     let mut out = HashMap::new();
     for c in jar.matches(uri_str) {
         out.insert(c.name().to_string(), c.value().to_string());
-    }
-    for raw in h.get_all(wreq::header::SET_COOKIE) {
-        if let Ok(s) = raw.to_str() {
-            if let Some((k, v)) = s.split(';').next().and_then(|p| p.split_once('=')) {
-                out.insert(k.trim().to_string(), v.trim().to_string());
-            }
-        }
     }
     out
 }
@@ -326,7 +319,20 @@ fn build_identity(cert_pem: &[u8], key_pem: &[u8]) -> CoreResult<Identity> {
     })
 }
 
-fn encode_multipart_body(items: &[MultipartItem]) -> (String, Vec<u8>) {
+fn sanitize_multipart_param(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\r' => out.push_str("%0D"),
+            '\n' => out.push_str("%0A"),
+            '"' => out.push_str("%22"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn encode_multipart_body(items: &[MultipartItem]) -> CoreResult<(String, Vec<u8>)> {
     let mut rnd = [0u8; 12];
     unsafe {
         btls_sys::RAND_bytes(rnd.as_mut_ptr(), rnd.len());
@@ -341,15 +347,20 @@ fn encode_multipart_body(items: &[MultipartItem]) -> (String, Vec<u8>) {
         body.extend_from_slice(b"--");
         body.extend_from_slice(boundary.as_bytes());
         body.extend_from_slice(b"\r\nContent-Disposition: form-data; name=\"");
-        body.extend_from_slice(field.replace('"', "\\\"").as_bytes());
+        body.extend_from_slice(sanitize_multipart_param(field).as_bytes());
         body.push(b'"');
         if let Some(fname) = filename {
             body.extend_from_slice(b"; filename=\"");
-            body.extend_from_slice(fname.replace('"', "\\\"").as_bytes());
+            body.extend_from_slice(sanitize_multipart_param(fname).as_bytes());
             body.push(b'"');
         }
         body.extend_from_slice(b"\r\n");
         if let Some(ct) = mime {
+            if ct.contains('\r') || ct.contains('\n') {
+                return Err(CoreError::value(format!(
+                    "Invalid MIME '{ct}': must not contain CR or LF"
+                )));
+            }
             body.extend_from_slice(b"Content-Type: ");
             body.extend_from_slice(ct.as_bytes());
             body.extend_from_slice(b"\r\n");
@@ -363,7 +374,7 @@ fn encode_multipart_body(items: &[MultipartItem]) -> (String, Vec<u8>) {
     body.extend_from_slice(b"--");
     body.extend_from_slice(boundary.as_bytes());
     body.extend_from_slice(b"--\r\n");
-    (format!("multipart/form-data; boundary={boundary}"), body)
+    Ok((format!("multipart/form-data; boundary={boundary}"), body))
 }
 
 // ---------------------------------------------------------------------------
@@ -569,7 +580,10 @@ impl NativeStream {
                     Some(stream) => match stream.next().await {
                         None => None,
                         Some(Ok(b)) => Some(b),
-                        Some(Err(e)) => return Err(e),
+                        Some(Err(e)) => {
+                            guard.take();
+                            return Err(e);
+                        }
                     },
                 };
                 if next.is_none() {
@@ -590,7 +604,10 @@ impl NativeStream {
                 Some(stream) => match stream.next().await {
                     None => None,
                     Some(Ok(b)) => Some(b.to_vec()),
-                    Some(Err(e)) => return Err(PyErr::from(e)),
+                    Some(Err(e)) => {
+                        guard.take();
+                        return Err(PyErr::from(e));
+                    }
                 },
             };
             if next.is_none() {
@@ -705,6 +722,7 @@ struct EmulationState {
 pub struct NativeSession {
     jar: Arc<Jar>,
     clients: Mutex<HashMap<ClientKey, Client>>,
+    ech_doh_client: Mutex<Option<Client>>,
     h3_pool: H3Pool,
     ech_cache: EchCache,
     ticket_cache: TicketCache,
@@ -752,6 +770,14 @@ pub struct NativeSession {
 
 impl NativeSession {
     pub(crate) fn from_config(cfg: SessionConfig) -> CoreResult<Self> {
+        let proto_only_count =
+            (cfg.http1_only as u8) + (cfg.http2_only as u8) + (cfg.http3_only as u8);
+        if proto_only_count > 1 {
+            return Err(CoreError::value(
+                "http1_only, http2_only, and http3_only are mutually exclusive",
+            ));
+        }
+
         let mut default_headers = HeaderMap::new();
         for (k, v) in cfg.headers {
             if let (Ok(hn), Ok(hv)) = (HeaderName::from_str(&k), HeaderValue::from_str(&v)) {
@@ -817,6 +843,7 @@ impl NativeSession {
         Ok(NativeSession {
             jar: Arc::new(Jar::default()),
             clients: Mutex::new(HashMap::new()),
+            ech_doh_client: Mutex::new(None),
             h3_pool: Arc::new(tokio::sync::Mutex::new(Default::default())),
             ech_cache: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             ticket_cache: Arc::new(Mutex::new(HashMap::new())),
@@ -1004,9 +1031,6 @@ impl NativeSession {
         }
 
         let uri_str = final_url.as_str();
-        for (k, v) in &req.cookies {
-            self.jar.add(format!("{k}={v}; Path=/"), uri_str);
-        }
 
         let use_verify = req.verify.unwrap_or(self.verify);
         let client = self.client_for(use_verify, req.ca_bundle.as_deref())?;
@@ -1051,11 +1075,13 @@ impl NativeSession {
         let has_caller_ua = req
             .headers
             .iter()
-            .any(|(k, _)| k.eq_ignore_ascii_case("user-agent"));
+            .any(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+            || self.default_headers.contains_key(wreq::header::USER_AGENT);
         let has_caller_ch = req
             .headers
             .iter()
-            .any(|(k, _)| k.eq_ignore_ascii_case("sec-ch-ua"));
+            .any(|(k, _)| k.eq_ignore_ascii_case("sec-ch-ua"))
+            || self.default_headers.contains_key("sec-ch-ua");
         let has_caller_ct = req
             .headers
             .iter()
@@ -1083,6 +1109,39 @@ impl NativeSession {
         for (k, v) in &req.headers {
             if let (Ok(hn), Ok(hv)) = (HeaderName::from_str(k), HeaderValue::from_str(v)) {
                 req_hdrs.insert(hn, hv);
+            }
+        }
+        if !req.cookies.is_empty() {
+            let mut merged_cookie = self
+                .jar
+                .matches(uri_str)
+                .map(|c| format!("{}={}", c.name(), c.value()))
+                .collect::<Vec<_>>()
+                .join("; ");
+            if let Some(def_c) = self
+                .default_headers
+                .get(wreq::header::COOKIE)
+                .and_then(|v| v.to_str().ok())
+            {
+                merged_cookie = h3_transport::merge_cookie_header_values(&merged_cookie, def_c);
+            }
+            if let Some(caller_c) = req_hdrs
+                .get(wreq::header::COOKIE)
+                .and_then(|v| v.to_str().ok())
+            {
+                merged_cookie = h3_transport::merge_cookie_header_values(&merged_cookie, caller_c);
+            }
+            let per_req: String = req
+                .cookies
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            merged_cookie = h3_transport::merge_cookie_header_values(&merged_cookie, &per_req);
+            if !merged_cookie.is_empty() {
+                if let Ok(hv) = HeaderValue::from_str(&merged_cookie) {
+                    req_hdrs.insert(wreq::header::COOKIE, hv);
+                }
             }
         }
         if !req_hdrs.is_empty() {
@@ -1164,11 +1223,6 @@ impl NativeSession {
             }
         }
 
-        let uri_str = final_url.as_str();
-        for (k, v) in &req.cookies {
-            self.jar.add(format!("{k}={v}; Path=/"), uri_str);
-        }
-
         let (preset_name, ua_ov, ch_ov) = if let Some(ref preset) = req.impersonate {
             let res = resolve_emulation(preset);
             (preset.clone(), res.ua_override, res.sec_ch_ua_override)
@@ -1195,9 +1249,29 @@ impl NativeSession {
                 merged_hdrs.push((k.clone(), v.clone()));
             }
         }
+        if !req.cookies.is_empty() {
+            let per_req: String = req
+                .cookies
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            if let Some(pos) = merged_hdrs
+                .iter()
+                .position(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+            {
+                let combined = h3_transport::merge_cookie_header_values(
+                    merged_hdrs[pos].1.as_str(),
+                    per_req.as_str(),
+                );
+                merged_hdrs[pos].1 = combined;
+            } else {
+                merged_hdrs.push(("cookie".to_string(), per_req));
+            }
+        }
 
         let body = if !req.files.is_empty() {
-            let (ct, encoded) = encode_multipart_body(&req.files);
+            let (ct, encoded) = encode_multipart_body(&req.files)?;
             if let Some(pos) = merged_hdrs
                 .iter()
                 .position(|(k, _)| k.eq_ignore_ascii_case("content-type"))
@@ -1329,6 +1403,40 @@ impl NativeSession {
         Ok((h3_spec, tcp_ech_spec))
     }
 
+    fn ech_doh_client(&self) -> CoreResult<Client> {
+        let mut guard = self
+            .ech_doh_client
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(ref c) = *guard {
+            return Ok(c.clone());
+        }
+        let mut b = Client::builder()
+            .timeout(self.timeout)
+            .tls_cert_verification(true)
+            .tls_verify_hostname(true);
+        if let Some(ct) = self.connect_timeout {
+            b = b.connect_timeout(ct);
+        }
+        if let Some(ip) = self.local_address {
+            b = b.local_address(ip);
+        }
+        if self.system_dns {
+            b = b.no_hickory_dns();
+        }
+        if let Some(ref p) = self.default_proxy {
+            let px = Proxy::all(p.as_str()).map_err(|e| {
+                CoreError::value(format!("Invalid proxy '{p}': {}", error_chain(&e)))
+            })?;
+            b = b.proxy(px);
+        }
+        let client = b
+            .build()
+            .map_err(|e| CoreError::runtime(format!("[builder] {}", error_chain(&e))))?;
+        *guard = Some(client.clone());
+        Ok(client)
+    }
+
     fn doh_client_for(
         &self,
         h3_spec: &Option<H3RequestSpec>,
@@ -1346,7 +1454,7 @@ impl NativeSession {
             if let Some(ref doh) = self.doh_resolver {
                 Ok(Some(doh.client().clone()))
             } else {
-                Ok(Some(self.client_for(true, None)?))
+                Ok(Some(self.ech_doh_client()?))
             }
         } else {
             Ok(None)
@@ -1399,7 +1507,7 @@ impl NativeSession {
         ))
     }
 
-    #[allow(dead_code, clippy::type_complexity)]
+    #[allow(dead_code, clippy::type_complexity, clippy::too_many_arguments)]
     pub(crate) fn ws_connect_sync_core(
         &self,
         url: &str,
@@ -1408,9 +1516,14 @@ impl NativeSession {
         verify: Option<bool>,
         ca_bundle: Option<&[u8]>,
         timeout: Option<f64>,
+        impersonate: Option<&str>,
     ) -> CoreResult<(u16, HashMap<String, String>, Option<String>, wreq::ws::WebSocket)> {
         let client = self.client_for(verify.unwrap_or(self.verify), ca_bundle)?;
         let mut ws_req = client.websocket(url);
+        if let Some(preset) = impersonate {
+            let res = resolve_emulation(preset);
+            ws_req = ws_req.emulation(res.emulation);
+        }
         let mut hdr_map = HeaderMap::new();
         for (k, v) in headers {
             if let (Ok(hn), Ok(hv)) = (HeaderName::from_str(k), HeaderValue::from_str(v)) {
@@ -1470,7 +1583,7 @@ impl NativeSession {
             if let Some(ref doh) = self.doh_resolver {
                 Some(doh.client().clone())
             } else {
-                Some(self.client_for(true, None)?)
+                Some(self.ech_doh_client()?)
             }
         } else {
             None
@@ -1545,11 +1658,20 @@ impl NativeSession {
         if dom.is_empty() {
             return;
         }
-        let cpath = match path {
-            Some(p) if !p.trim().is_empty() => p.trim(),
-            _ => "/",
+        let cpath_owned = match path {
+            Some(p) if !p.trim().is_empty() => {
+                let pt = p.trim();
+                if pt.starts_with('/') {
+                    pt.to_string()
+                } else {
+                    format!("/{pt}")
+                }
+            }
+            _ => "/".to_string(),
         };
-        let is_ip = dom.parse::<IpAddr>().is_ok();
+        let cpath = cpath_owned.as_str();
+        let raw_ip = dom.trim_start_matches('[').trim_end_matches(']');
+        let is_ip = raw_ip.parse::<IpAddr>().is_ok();
         let mut raw = if is_ip {
             format!("{name}={value}; Path={cpath}")
         } else {
@@ -1562,10 +1684,10 @@ impl NativeSession {
             raw.push_str("; HttpOnly");
         }
         let scheme = if secure { "https" } else { "http" };
-        let host_part = if dom.contains(':') && !dom.starts_with('[') {
-            format!("[{dom}]")
+        let host_part = if raw_ip.contains(':') {
+            format!("[{raw_ip}]")
         } else {
-            dom.to_string()
+            raw_ip.to_string()
         };
         let url = format!("{scheme}://{host_part}{cpath}");
         self.jar.add(raw, &url);
@@ -1607,17 +1729,26 @@ impl NativeSession {
             .collect();
 
         for (cname, dom, cpath, secure) in targets {
-            let clean_dom = dom.trim().trim_start_matches('.');
+            let clean_dom = dom
+                .trim()
+                .trim_start_matches('.')
+                .trim_start_matches('[')
+                .trim_end_matches(']');
             if clean_dom.is_empty() {
                 continue;
             }
+            let norm_path = if cpath.starts_with('/') {
+                cpath
+            } else {
+                format!("/{cpath}")
+            };
             let scheme = if secure { "https" } else { "http" };
-            let host_part = if clean_dom.contains(':') && !clean_dom.starts_with('[') {
+            let host_part = if clean_dom.contains(':') {
                 format!("[{clean_dom}]")
             } else {
                 clean_dom.to_string()
             };
-            let uri = format!("{scheme}://{host_part}{cpath}");
+            let uri = format!("{scheme}://{host_part}{norm_path}");
             self.jar.remove(cname, &uri);
         }
     }
@@ -1647,11 +1778,21 @@ impl NativeSession {
     pub(crate) fn close_core(&self) {
         let mut cache = self.clients.lock().unwrap_or_else(|p| p.into_inner());
         cache.clear();
+        *self
+            .ech_doh_client
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = None;
         clear_h3_pool_sync(&self.h3_pool);
         self.ticket_cache
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clear();
+    }
+}
+
+impl Drop for NativeSession {
+    fn drop(&mut self) {
+        self.close_core();
     }
 }
 
@@ -1689,6 +1830,14 @@ async fn finish_dual_response(
     doh_resolver: Option<DohResolver>,
     doh_client: Option<Client>,
 ) -> CoreResult<NativeResponse> {
+    let explicit_ech = h3_spec
+        .as_ref()
+        .is_some_and(|s| s.ech_config_list.is_some())
+        || tcp_ech_spec
+            .as_ref()
+            .is_some_and(|s| s.ech_config_list.is_some());
+    let mut last_ech_err: Option<CoreError> = None;
+
     if let Some(spec) = h3_spec {
         let strict = spec.strict_h3;
         match execute_h3_request(
@@ -1704,11 +1853,15 @@ async fn finish_dual_response(
         {
             Ok(resp) => return Ok(resp),
             Err(e) if strict => return Err(e),
-            Err(_) => {}
+            Err(e) => {
+                if explicit_ech {
+                    last_ech_err = Some(e);
+                }
+            }
         }
     }
     if let Some(tspec) = tcp_ech_spec {
-        if let Ok(out) = tcp_ech::execute_tcp_ech_request(
+        match tcp_ech::execute_tcp_ech_request(
             tspec,
             Arc::clone(&jar),
             ech_cache,
@@ -1718,8 +1871,12 @@ async fn finish_dual_response(
         )
         .await
         {
-            return Ok(tcp_ech_outcome_to_response(out, &jar));
+            Ok(out) => return Ok(tcp_ech_outcome_to_response(out, &jar)),
+            Err(e) if explicit_ech => return Err(CoreError::runtime(e)),
+            Err(_) => {}
         }
+    } else if let Some(e) = last_ech_err {
+        return Err(e);
     }
     finish_response(rb, jar).await
 }
@@ -1736,6 +1893,14 @@ async fn start_dual_stream(
     doh_resolver: Option<DohResolver>,
     doh_client: Option<Client>,
 ) -> CoreResult<NativeStream> {
+    let explicit_ech = h3_spec
+        .as_ref()
+        .is_some_and(|s| s.ech_config_list.is_some())
+        || tcp_ech_spec
+            .as_ref()
+            .is_some_and(|s| s.ech_config_list.is_some());
+    let mut last_ech_err: Option<CoreError> = None;
+
     if let Some(spec) = h3_spec {
         let strict = spec.strict_h3;
         match execute_h3_stream(
@@ -1751,11 +1916,15 @@ async fn start_dual_stream(
         {
             Ok(stream) => return Ok(stream),
             Err(e) if strict => return Err(e),
-            Err(_) => {}
+            Err(e) => {
+                if explicit_ech {
+                    last_ech_err = Some(e);
+                }
+            }
         }
     }
     if let Some(tspec) = tcp_ech_spec {
-        if let Ok(out) = tcp_ech::execute_tcp_ech_stream(
+        match tcp_ech::execute_tcp_ech_stream(
             tspec,
             Arc::clone(&jar),
             ech_cache,
@@ -1765,28 +1934,34 @@ async fn start_dual_stream(
         )
         .await
         {
-            let encoding = charset_of(&out.wreq_headers)
-                .map(|e| e.name().to_ascii_lowercase())
-                .unwrap_or_default();
-            let cookies = collect_cookies(&jar, &out.final_url, &out.wreq_headers);
-            let stream: BodyStream =
-                Box::pin(out.body_stream.map(|res| res.map_err(CoreError::runtime)));
-            return Ok(NativeStream {
-                status_code: out.status_code,
-                headers: out.headers_map,
-                cookies,
-                encoding,
-                url: out.final_url,
-                elapsed: out.elapsed,
-                http_version: "HTTP/2".to_string(),
-                remote_addr: out.remote_addr,
-                peer_certificate: out.peer_certificate,
-                history: out.history,
-                ech_accepted: out.ech_accepted,
-                tls_resumed: out.tls_resumed,
-                inner: Arc::new(tokio::sync::Mutex::new(Some(stream))),
-            });
+            Ok(out) => {
+                let encoding = charset_of(&out.wreq_headers)
+                    .map(|e| e.name().to_ascii_lowercase())
+                    .unwrap_or_default();
+                let cookies = collect_cookies(&jar, &out.final_url, &out.wreq_headers);
+                let stream: BodyStream =
+                    Box::pin(out.body_stream.map(|res| res.map_err(CoreError::runtime)));
+                return Ok(NativeStream {
+                    status_code: out.status_code,
+                    headers: out.headers_map,
+                    cookies,
+                    encoding,
+                    url: out.final_url,
+                    elapsed: out.elapsed,
+                    http_version: "HTTP/2".to_string(),
+                    remote_addr: out.remote_addr,
+                    peer_certificate: out.peer_certificate,
+                    history: out.history,
+                    ech_accepted: out.ech_accepted,
+                    tls_resumed: out.tls_resumed,
+                    inner: Arc::new(tokio::sync::Mutex::new(Some(stream))),
+                });
+            }
+            Err(e) if explicit_ech => return Err(CoreError::runtime(e)),
+            Err(_) => {}
         }
+    } else if let Some(e) = last_ech_err {
+        return Err(e);
     }
     start_stream(rb, jar).await
 }
@@ -2293,10 +2468,14 @@ impl NativeSession {
     ) -> PyResult<NativeWebSocket> {
         let client = self.client_for(verify.unwrap_or(self.verify), None)?;
         let mut ws_req = client.websocket(url);
+        let mut hdr_map = HeaderMap::new();
         for (k, v) in dict_pairs(headers)? {
             if let (Ok(hn), Ok(hv)) = (HeaderName::from_str(&k), HeaderValue::from_str(&v)) {
-                ws_req = ws_req.header(hn, hv);
+                hdr_map.insert(hn, hv);
             }
+        }
+        if !hdr_map.is_empty() {
+            ws_req = ws_req.headers(hdr_map);
         }
         if let Some(p) = proxy {
             let px = Proxy::all(p.as_str())
@@ -2334,10 +2513,14 @@ impl NativeSession {
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.client_for(verify.unwrap_or(self.verify), None)?;
         let mut ws_req = client.websocket(url);
+        let mut hdr_map = HeaderMap::new();
         for (k, v) in dict_pairs(headers)? {
             if let (Ok(hn), Ok(hv)) = (HeaderName::from_str(&k), HeaderValue::from_str(&v)) {
-                ws_req = ws_req.header(hn, hv);
+                hdr_map.insert(hn, hv);
             }
+        }
+        if !hdr_map.is_empty() {
+            ws_req = ws_req.headers(hdr_map);
         }
         if let Some(p) = proxy {
             let px = Proxy::all(p.as_str())
@@ -2410,34 +2593,96 @@ impl NativeSession {
                 .get_item("url")?
                 .ok_or_else(|| PyValueError::new_err("gather spec missing 'url'"))?
                 .extract()?;
-            let params_any = d.get_item("params")?;
-            let params = params_any.as_ref().and_then(|v| v.downcast::<PyDict>().ok());
-            let headers_any = d.get_item("headers")?;
-            let headers = headers_any.as_ref().and_then(|v| v.downcast::<PyDict>().ok());
-            let cookies_any = d.get_item("cookies")?;
-            let cookies = cookies_any.as_ref().and_then(|v| v.downcast::<PyDict>().ok());
-            let data: Option<Vec<u8>> = d.get_item("data")?.and_then(|v| v.extract().ok());
-            let json_str: Option<String> = d.get_item("json")?.and_then(|v| v.extract().ok());
-            let files_any = d.get_item("files")?;
-            let files = files_any.as_ref().and_then(|v| v.downcast::<PyList>().ok());
-            let timeout: Option<f64> = d.get_item("timeout")?.and_then(|v| v.extract().ok());
-            let proxy: Option<String> = d.get_item("proxy")?.and_then(|v| v.extract().ok());
-            let allow_redirects: Option<bool> =
-                d.get_item("allow_redirects")?.and_then(|v| v.extract().ok());
-            let verify: Option<bool> = d.get_item("verify")?.and_then(|v| v.extract().ok());
-            let ca_bundle: Option<Vec<u8>> = d.get_item("ca_bundle")?.and_then(|v| v.extract().ok());
-            let header_order: Option<Vec<String>> =
-                d.get_item("header_order")?.and_then(|v| v.extract().ok());
-            let impersonate: Option<String> =
-                d.get_item("impersonate")?.and_then(|v| v.extract().ok());
-            let local_address: Option<String> =
-                d.get_item("local_address")?.and_then(|v| v.extract().ok());
-            let http3: Option<bool> = d.get_item("http3")?.and_then(|v| v.extract().ok());
-            let alt_svc_port: Option<u16> =
-                d.get_item("alt_svc_port")?.and_then(|v| v.extract().ok());
-            let ech: Option<bool> = d.get_item("ech")?.and_then(|v| v.extract().ok());
-            let ech_config_list: Option<Vec<u8>> =
-                d.get_item("ech_config_list")?.and_then(|v| v.extract().ok());
+            let params_any = d.get_item("params")?.filter(|v| !v.is_none());
+            let params = match params_any.as_ref() {
+                Some(v) => Some(v.downcast::<PyDict>()?),
+                None => None,
+            };
+            let headers_any = d.get_item("headers")?.filter(|v| !v.is_none());
+            let headers = match headers_any.as_ref() {
+                Some(v) => Some(v.downcast::<PyDict>()?),
+                None => None,
+            };
+            let cookies_any = d.get_item("cookies")?.filter(|v| !v.is_none());
+            let cookies = match cookies_any.as_ref() {
+                Some(v) => Some(v.downcast::<PyDict>()?),
+                None => None,
+            };
+            let data: Option<Vec<u8>> = d
+                .get_item("data")?
+                .filter(|v| !v.is_none())
+                .map(|v| v.extract())
+                .transpose()?;
+            let json_str: Option<String> = d
+                .get_item("json")?
+                .filter(|v| !v.is_none())
+                .map(|v| v.extract())
+                .transpose()?;
+            let files_any = d.get_item("files")?.filter(|v| !v.is_none());
+            let files = match files_any.as_ref() {
+                Some(v) => Some(v.downcast::<PyList>()?),
+                None => None,
+            };
+            let timeout: Option<f64> = d
+                .get_item("timeout")?
+                .filter(|v| !v.is_none())
+                .map(|v| v.extract())
+                .transpose()?;
+            let proxy: Option<String> = d
+                .get_item("proxy")?
+                .filter(|v| !v.is_none())
+                .map(|v| v.extract())
+                .transpose()?;
+            let allow_redirects: Option<bool> = d
+                .get_item("allow_redirects")?
+                .filter(|v| !v.is_none())
+                .map(|v| v.extract())
+                .transpose()?;
+            let verify: Option<bool> = d
+                .get_item("verify")?
+                .filter(|v| !v.is_none())
+                .map(|v| v.extract())
+                .transpose()?;
+            let ca_bundle: Option<Vec<u8>> = d
+                .get_item("ca_bundle")?
+                .filter(|v| !v.is_none())
+                .map(|v| v.extract())
+                .transpose()?;
+            let header_order: Option<Vec<String>> = d
+                .get_item("header_order")?
+                .filter(|v| !v.is_none())
+                .map(|v| v.extract())
+                .transpose()?;
+            let impersonate: Option<String> = d
+                .get_item("impersonate")?
+                .filter(|v| !v.is_none())
+                .map(|v| v.extract())
+                .transpose()?;
+            let local_address: Option<String> = d
+                .get_item("local_address")?
+                .filter(|v| !v.is_none())
+                .map(|v| v.extract())
+                .transpose()?;
+            let http3: Option<bool> = d
+                .get_item("http3")?
+                .filter(|v| !v.is_none())
+                .map(|v| v.extract())
+                .transpose()?;
+            let alt_svc_port: Option<u16> = d
+                .get_item("alt_svc_port")?
+                .filter(|v| !v.is_none())
+                .map(|v| v.extract())
+                .transpose()?;
+            let ech: Option<bool> = d
+                .get_item("ech")?
+                .filter(|v| !v.is_none())
+                .map(|v| v.extract())
+                .transpose()?;
+            let ech_config_list: Option<Vec<u8>> = d
+                .get_item("ech_config_list")?
+                .filter(|v| !v.is_none())
+                .map(|v| v.extract())
+                .transpose()?;
 
             inputs.push(build_py_request_input(
                 &method,

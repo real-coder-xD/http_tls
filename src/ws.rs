@@ -70,6 +70,10 @@ async fn recv_next_ws(
         return Ok(None);
     }
     let mut guard = stream.lock().await;
+    // Register Notify waiter BEFORE checking `cancelled` to eliminate lost-wakeup race.
+    let notified = cancel.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
     if cancelled.load(Ordering::Acquire) {
         guard.take();
         return Ok(None);
@@ -80,7 +84,7 @@ async fn recv_next_ws(
     };
     tokio::select! {
         biased;
-        _ = cancel.notified() => {
+        _ = &mut notified => {
             guard.take();
             Ok(None)
         }
@@ -108,6 +112,7 @@ async fn recv_next_ws(
 
 async fn close_ws_sink(
     sink: WsSink,
+    stream: WsStream,
     cancel: Arc<Notify>,
     cancelled: Arc<AtomicBool>,
     code: u16,
@@ -115,6 +120,9 @@ async fn close_ws_sink(
 ) {
     cancelled.store(true, Ordering::Release);
     cancel.notify_waiters();
+    if let Ok(mut sg) = stream.try_lock() {
+        sg.take();
+    }
     if let Some(mut s) = sink.lock().await.take() {
         let frame = CloseFrame {
             code: CloseCode::from(code),
@@ -201,11 +209,12 @@ impl NativeWebSocket {
     #[pyo3(signature = (code = 1000, reason = ""))]
     pub fn close(&self, py: Python<'_>, code: u16, reason: &str) -> PyResult<()> {
         let sink = Arc::clone(&self.sink);
+        let stream = Arc::clone(&self.stream);
         let cancel = Arc::clone(&self.cancel);
         let cancelled = Arc::clone(&self.cancelled);
         let reason_str = reason.to_string();
         py.allow_threads(move || {
-            runtime().block_on(close_ws_sink(sink, cancel, cancelled, code, reason_str));
+            runtime().block_on(close_ws_sink(sink, stream, cancel, cancelled, code, reason_str));
             Ok(())
         })
     }
@@ -213,11 +222,12 @@ impl NativeWebSocket {
     #[pyo3(signature = (code = 1000, reason = ""))]
     pub fn aclose<'py>(&self, py: Python<'py>, code: u16, reason: &str) -> PyResult<Bound<'py, PyAny>> {
         let sink = Arc::clone(&self.sink);
+        let stream = Arc::clone(&self.stream);
         let cancel = Arc::clone(&self.cancel);
         let cancelled = Arc::clone(&self.cancelled);
         let reason_str = reason.to_string();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            close_ws_sink(sink, cancel, cancelled, code, reason_str).await;
+            close_ws_sink(sink, stream, cancel, cancelled, code, reason_str).await;
             Ok(())
         })
     }

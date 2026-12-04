@@ -798,8 +798,7 @@ pub unsafe fn capi_gather(request_json: *const c_char) -> *mut c_char {
         let session = if let Some(sid) = opt_string(&obj, "session_id").filter(|s| !s.trim().is_empty()) {
             get_session(&sid)?
         } else {
-            let mut cfg = parse_session_config_json(&obj)?;
-            cfg.headers.clear();
+            let cfg = parse_session_config_json(&obj)?;
             Arc::new(NativeSession::from_config(cfg)?)
         };
 
@@ -915,8 +914,20 @@ pub unsafe fn capi_set_cookies(request_json: *const c_char) -> *mut c_char {
 
                     if let Some(ref dom) = domain {
                         let clean_dom = dom.trim().trim_start_matches('.');
-                        if clean_dom.parse::<std::net::IpAddr>().is_ok() {
-                            let cpath = path.as_deref().unwrap_or("/");
+                        let raw_ip = clean_dom.trim_start_matches('[').trim_end_matches(']');
+                        if raw_ip.parse::<std::net::IpAddr>().is_ok() {
+                            let cpath_owned = match path.as_deref() {
+                                Some(p) if !p.trim().is_empty() => {
+                                    let pt = p.trim();
+                                    if pt.starts_with('/') {
+                                        pt.to_string()
+                                    } else {
+                                        format!("/{pt}")
+                                    }
+                                }
+                                _ => "/".to_string(),
+                            };
+                            let cpath = cpath_owned.as_str();
                             let mut raw = format!("{name}={value}; Path={cpath}");
                             if secure {
                                 raw.push_str("; Secure");
@@ -925,8 +936,13 @@ pub unsafe fn capi_set_cookies(request_json: *const c_char) -> *mut c_char {
                                 raw.push_str("; HttpOnly");
                             }
                             let scheme = if secure { "https" } else { "http" };
+                            let host_part = if raw_ip.contains(':') {
+                                format!("[{raw_ip}]")
+                            } else {
+                                raw_ip.to_string()
+                            };
                             let u = entry_url
-                                .unwrap_or_else(|| format!("{scheme}://{clean_dom}{cpath}"));
+                                .unwrap_or_else(|| format!("{scheme}://{host_part}{cpath}"));
                             session.add_raw_cookie_core(&raw, &u);
                         } else {
                             session.set_cookie_core(
@@ -939,7 +955,18 @@ pub unsafe fn capi_set_cookies(request_json: *const c_char) -> *mut c_char {
                             );
                         }
                     } else if let Some(ref u) = entry_url {
-                        let cpath = path.as_deref().unwrap_or("/");
+                        let cpath_owned = match path.as_deref() {
+                            Some(p) if !p.trim().is_empty() => {
+                                let pt = p.trim();
+                                if pt.starts_with('/') {
+                                    pt.to_string()
+                                } else {
+                                    format!("/{pt}")
+                                }
+                            }
+                            _ => "/".to_string(),
+                        };
+                        let cpath = cpath_owned.as_str();
                         let mut raw = format!("{name}={value}; Path={cpath}");
                         if secure {
                             raw.push_str("; Secure");
@@ -1203,6 +1230,9 @@ pub unsafe fn capi_stream_read(request_json: *const c_char) -> *mut c_char {
                     return Ok(None);
                 }
                 let mut guard = inner.lock().await;
+                let notified = cancel.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
                 if cancelled.load(Ordering::Acquire) {
                     guard.take();
                     return Ok(None);
@@ -1212,7 +1242,7 @@ pub unsafe fn capi_stream_read(request_json: *const c_char) -> *mut c_char {
                     Some(stream) => {
                         tokio::select! {
                             biased;
-                            _ = cancel.notified() => None,
+                            _ = &mut notified => None,
                             item = stream.next() => match item {
                                 None => None,
                                 Some(Ok(b)) => Some(b),
@@ -1306,15 +1336,16 @@ pub unsafe fn capi_ws_connect(request_json: *const c_char) -> *mut c_char {
         let verify = obj.get("verify").and_then(Value::as_bool);
         let timeout = obj.get("timeout").and_then(Value::as_f64);
         let ca_bundle = load_pem_bytes(&obj, "ca_bundle_pem", "ca_bundle_path", Some("ca_bundle_base64"))?;
+        let impersonate = opt_string(&obj, "impersonate").filter(|s| !s.trim().is_empty());
 
-        let session = if let Some(sid) =
+        let (session, req_impersonate) = if let Some(sid) =
             opt_string(&obj, "session_id").filter(|s| !s.trim().is_empty())
         {
-            get_session(&sid)?
+            (get_session(&sid)?, impersonate.as_deref())
         } else {
             let mut cfg = parse_session_config_json(&obj)?;
             cfg.headers.clear();
-            Arc::new(NativeSession::from_config(cfg)?)
+            (Arc::new(NativeSession::from_config(cfg)?), None)
         };
 
         let (status_code, resp_headers, protocol, ws) = session.ws_connect_sync_core(
@@ -1324,6 +1355,7 @@ pub unsafe fn capi_ws_connect(request_json: *const c_char) -> *mut c_char {
             verify,
             ca_bundle.as_deref(),
             timeout,
+            req_impersonate,
         )?;
         let (sink, stream) = ws.split();
         let ws_id = next_handle_id("ws");
@@ -1414,6 +1446,9 @@ pub unsafe fn capi_ws_recv(request_json: *const c_char) -> *mut c_char {
                     return Ok(None);
                 }
                 let mut guard = stream.lock().await;
+                let notified = cancel.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
                 if cancelled.load(Ordering::Acquire) {
                     guard.take();
                     return Ok(None);
@@ -1424,7 +1459,7 @@ pub unsafe fn capi_ws_recv(request_json: *const c_char) -> *mut c_char {
                 };
                 tokio::select! {
                     biased;
-                    _ = cancel.notified() => {
+                    _ = &mut notified => {
                         guard.take();
                         Ok(None)
                     }

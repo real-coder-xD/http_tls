@@ -67,7 +67,7 @@ except ImportError:
     JsonDocument = Any  # type: ignore[misc, assignment]
     _RustSession = None
     _NativeWebSocket = None
-    __version__ = "1.2.1"
+    __version__ = "1.4.1"
     _rust_parse_html = None
     _rust_parse_json = None
     _rust_extract_re = None
@@ -408,10 +408,18 @@ def parse_akamai_h2_to_http2_options(akamai_fp: str) -> Dict[str, Any]:
     return opts
 
 
-def _apply_fetch_headers(req_headers: Dict[str, str], fetch_mode: Optional[str], referer: Optional[str]) -> None:
+def _apply_fetch_headers(
+    req_headers: Dict[str, str],
+    fetch_mode: Optional[str],
+    referer: Optional[str],
+    existing_headers: Optional[Any] = None,
+) -> None:
     existing_lower = {k.lower() for k in req_headers}
+    if existing_headers:
+        existing_lower.update(k.lower() for k in existing_headers)
     if referer and "referer" not in existing_lower:
         req_headers["Referer"] = referer
+        existing_lower.add("referer")
     if not fetch_mode:
         return
     mode = fetch_mode.strip().lower()
@@ -575,6 +583,18 @@ def _split_identity(cert: Union[str, Tuple[str, str], None]) -> Tuple[Optional[b
 def _normalize_files(files: Any) -> Optional[List[Tuple[str, Optional[str], bytes, Optional[str]]]]:
     if not files:
         return None
+    # Allow already-normalized 4-tuples `(field, filename, bytes, content_type)` to pass through idempotently
+    if (
+        isinstance(files, list)
+        and all(
+            isinstance(item, tuple)
+            and len(item) == 4
+            and isinstance(item[0], str)
+            and isinstance(item[2], (bytes, bytearray))
+            for item in files
+        )
+    ):
+        return [(f, fn, bytes(b), ct) for f, fn, b, ct in files]
     pairs = files.items() if isinstance(files, dict) else list(files)
     out: List[Tuple[str, Optional[str], bytes, Optional[str]]] = []
     for field, spec in pairs:
@@ -678,6 +698,31 @@ class Cookies(dict):
         for k, v in items:
             self.set(str(k), str(v))
 
+    def pop(self, name: str, *args: Any) -> Any:  # type: ignore[override]
+        if len(args) > 1:
+            raise TypeError(f"pop expected at most 2 arguments, got {1 + len(args)}")
+        if super().__contains__(name):
+            val = super().__getitem__(name)
+            self.delete(name)
+            return val
+        if args:
+            return args[0]
+        raise KeyError(name)
+
+    def popitem(self) -> Tuple[str, str]:  # type: ignore[override]
+        if not len(self):
+            raise KeyError("popitem(): dictionary is empty")
+        name = next(reversed(list(super().keys())))
+        val = super().__getitem__(name)
+        self.delete(name)
+        return (name, val)
+
+    def setdefault(self, name: str, default: str = "") -> str:  # type: ignore[override]
+        if super().__contains__(name):
+            return super().__getitem__(name)
+        self.set(name, default)
+        return default
+
     def _sync_from_response(
         self,
         resp_cookies: Dict[str, str],
@@ -686,6 +731,9 @@ class Cookies(dict):
         """Synchronize domain/path-scoped cookies from the Rust cookie jar without polluting unscoped defaults."""
         if jar_entries is not None:
             self._scoped.clear()
+            super().clear()
+            for k, v in self._unscoped.items():
+                super().__setitem__(k, v)
             for name, val, dom, cpath, sec, ho in jar_entries:
                 d_norm = self._norm_domain(dom)
                 p_norm = cpath or "/"
@@ -732,6 +780,12 @@ class Cookies(dict):
                 self._on_set(name, value, d_norm, p_norm, secure, http_only)
             super().__setitem__(name, value)
         else:
+            # Clear shadowed scoped entries for the same name so unscoped overrides take effect
+            stale = [k for k in self._scoped if k[2] == name]
+            for k in stale:
+                del self._scoped[k]
+            if stale and self._on_delete is not None:
+                self._on_delete(name, None, None)
             self._unscoped[name] = value
             super().__setitem__(name, value)
 
@@ -774,6 +828,24 @@ class Cookies(dict):
             self._on_delete(name, d_norm, path)
         self._refresh_view_key(name)
 
+    def list_records(self) -> List[Dict[str, Any]]:
+        """Return all cookie records (scoped + unscoped) as a list of metadata dicts."""
+        out: List[Dict[str, Any]] = [dict(rec) for rec in self._scoped.values()]
+        scoped_names = {k[2] for k in self._scoped}
+        for name, val in self._unscoped.items():
+            if name not in scoped_names:
+                out.append(
+                    {
+                        "name": name,
+                        "value": val,
+                        "domain": "",
+                        "path": "/",
+                        "secure": False,
+                        "httpOnly": False,
+                    }
+                )
+        return out
+
     def get_dict(self, domain: Optional[str] = None, path: Optional[str] = None) -> Dict[str, str]:
         """Return cookies as a dictionary, optionally filtered by `domain` and `path` (requests-compatible)."""
         if domain is None and path is None:
@@ -812,7 +884,7 @@ class Cookies(dict):
 
 class _OkDescriptor:
     def __init__(self, is_ok: bool):
-        self._is_ok = is_ok
+        self._is_ok = bool(is_ok)
 
     def __bool__(self) -> bool:
         return self._is_ok
@@ -820,8 +892,30 @@ class _OkDescriptor:
     def __call__(self) -> bool:
         return self._is_ok
 
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, _OkDescriptor):
+            return self._is_ok == other._is_ok
+        if isinstance(other, bool):
+            return self._is_ok == other
+        return NotImplemented
+
+    def __hash__(self) -> int:
+        return hash(self._is_ok)
+
     def __repr__(self) -> str:
         return str(self._is_ok)
+
+
+_CONTENT_UNSET: Any = object()
+_CHARSET_RE = re.compile(r"charset\s*=\s*[\"']?([^;\"'\s]+)", re.IGNORECASE)
+
+
+def _extract_charset(headers: CaseInsensitiveDict) -> Optional[str]:
+    ct = headers.get("content-type", "")
+    if not ct:
+        return None
+    m = _CHARSET_RE.search(str(ct))
+    return m.group(1).strip().lower() if m else None
 
 
 class Response:
@@ -832,9 +926,9 @@ class Response:
         status_code: int,
         headers: Dict[str, str],
         url: str,
-        content: Optional[bytes] = b"",
+        content: Any = _CONTENT_UNSET,
         text: Optional[str] = None,
-        encoding: Optional[str] = "utf-8",
+        encoding: Optional[str] = None,
         elapsed: float = 0.0,
         cookies: Optional[Dict[str, str]] = None,
         http_version: str = "HTTP/1.1",
@@ -852,7 +946,7 @@ class Response:
         self.status_code = status_code
         self.headers = CaseInsensitiveDict(headers)
         self.url = url
-        self.encoding = encoding or None
+        self._encoding: Optional[str] = encoding or _extract_charset(self.headers) or "utf-8"
         self.elapsed = elapsed
         self.cookies = Cookies(cookies)
         self.http_version = http_version
@@ -865,11 +959,33 @@ class Response:
         self._raw_chunks = raw_chunks
         self._async_stream = async_stream
         self._closer = closer
-        self._content: Optional[bytes] = None if (raw_chunks is not None or async_stream is not None) else (content or b"")
-        self._text = text
+        if raw_chunks is not None or async_stream is not None:
+            self._content: Optional[bytes] = None
+        elif content is _CONTENT_UNSET:
+            self._content = text.encode(self._encoding or "utf-8", errors="replace") if text is not None else b""
+        elif content is None:
+            self._content = text.encode(self._encoding or "utf-8", errors="replace") if text is not None else b""
+        else:
+            self._content = bytes(content)
+        self._text: Optional[str] = text
+        self._text_encoding: Optional[str] = self._encoding if text is not None else None
         self._num_bytes_downloaded: int = len(self._content) if self._content is not None else 0
         self._doc_cache: Optional[Any] = None
         self._json_cache: Optional[Any] = None
+
+    @property
+    def encoding(self) -> Optional[str]:
+        return self._encoding
+
+    @encoding.setter
+    def encoding(self, value: Optional[str]) -> None:
+        if value != self._encoding:
+            self._encoding = value
+            if self._content is not None:
+                self._text = None
+                self._text_encoding = None
+                self._doc_cache = None
+                self._json_cache = None
 
     @property
     def content(self) -> bytes:
@@ -879,13 +995,15 @@ class Response:
 
     @property
     def text(self) -> str:
-        if self._text is None:
-            self._text = self.content.decode(self.encoding or "utf-8", errors="replace")
+        eff_enc = self._encoding or "utf-8"
+        if self._text is None or (self._content is not None and self._text_encoding != eff_enc):
+            self._text = self.content.decode(eff_enc, errors="replace")
+            self._text_encoding = eff_enc
         return self._text
 
     @property
     def apparent_encoding(self) -> str:
-        return self.encoding or "utf-8"
+        return self._encoding or "utf-8"
 
     def _drain(self) -> Iterator[bytes]:
         if self._raw_chunks is None:
@@ -893,13 +1011,20 @@ class Response:
                 stream, self._async_stream = self._async_stream, None
                 try:
                     while True:
-                        chunk = stream.read_chunk()
+                        try:
+                            chunk = stream.read_chunk()
+                        except RuntimeError as exc:
+                            raise _translate_error(exc) from exc
                         if chunk is None:
                             return
                         if chunk:
                             self._num_bytes_downloaded += len(chunk)
                             yield chunk
                 finally:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
                     self.close()
                 return
             raise RuntimeError("The content for this response was already consumed")
@@ -913,6 +1038,8 @@ class Response:
             self.close()
 
     def iter_content(self, chunk_size: Optional[int] = 1, decode_unicode: bool = False) -> Iterator[Any]:
+        if chunk_size is not None and chunk_size <= 0:
+            raise ValueError("chunk_size must be a positive integer or None")
         if self._content is not None:
             data = self._content
             step = chunk_size or len(data) or 1
@@ -925,7 +1052,7 @@ class Response:
         if not decode_unicode:
             yield from source
             return
-        decoder = codecs.getincrementaldecoder(self.encoding or "utf-8")(errors="replace")
+        decoder = codecs.getincrementaldecoder(self._encoding or "utf-8")(errors="replace")
         for chunk in source:
             out = decoder.decode(chunk)
             if out:
@@ -935,6 +1062,8 @@ class Response:
             yield tail
 
     async def aiter_bytes(self, chunk_size: Optional[int] = None) -> AsyncIterator[bytes]:
+        if chunk_size is not None and chunk_size <= 0:
+            raise ValueError("chunk_size must be a positive integer or None")
         if self._content is not None:
             data = self._content
             step = chunk_size or len(data) or 1
@@ -949,7 +1078,10 @@ class Response:
         buf = bytearray()
         try:
             while True:
-                raw = await stream.aread_chunk()
+                try:
+                    raw = await stream.aread_chunk()
+                except RuntimeError as exc:
+                    raise _translate_error(exc) from exc
                 if raw is None:
                     break
                 chunk = bytes(raw)
@@ -966,15 +1098,31 @@ class Response:
             if buf:
                 yield bytes(buf)
         finally:
+            try:
+                await stream.aclose()
+            except Exception:
+                pass
             await self.aclose()
 
     async def aiter_lines(self) -> AsyncIterator[str]:
-        decoder = codecs.getincrementaldecoder(self.encoding or "utf-8")(errors="replace")
+        decoder = codecs.getincrementaldecoder(self._encoding or "utf-8")(errors="replace")
         pending = ""
         async for chunk in self.aiter_bytes():
             text = pending + decoder.decode(chunk)
+            if not text:
+                pending = ""
+                continue
+            # Hold back a trailing CR so CRLF split across chunk boundaries emits one newline, not two.
+            hold_cr = text.endswith("\r")
+            if hold_cr:
+                text = text[:-1]
             lines = text.splitlines()
-            if lines and text and not text.endswith(("\n", "\r")):
+            if hold_cr:
+                if lines and text and not text.endswith(("\n", "\r")):
+                    pending = lines.pop() + "\r"
+                else:
+                    pending = "\r"
+            elif lines and text and not text.endswith(("\n", "\r")):
                 pending = lines.pop()
             else:
                 pending = ""
@@ -999,20 +1147,47 @@ class Response:
     def iter_lines(
         self, chunk_size: int = 512, decode_unicode: bool = False, delimiter: Optional[Any] = None
     ) -> Iterator[Any]:
-        pending = None
+        pending: Any = None
+        cr: Any = "\r" if decode_unicode else b"\r"
+        crlf: Any = ("\n", "\r") if decode_unicode else (b"\n", b"\r")
         for chunk in self.iter_content(chunk_size=chunk_size, decode_unicode=decode_unicode):
             if pending is not None:
                 chunk = pending + chunk
-            lines = chunk.split(delimiter) if delimiter else chunk.splitlines()
-            if lines and lines[-1] and chunk and lines[-1][-1] == chunk[-1]:
-                pending = lines.pop()
-            else:
                 pending = None
-            yield from lines
-        if pending is not None:
-            yield pending
+            if not chunk:
+                continue
+            if delimiter:
+                lines = chunk.split(delimiter)
+                pending = lines.pop() if lines else None
+                yield from lines
+            else:
+                hold_cr = chunk.endswith(cr)
+                if hold_cr:
+                    chunk = chunk[:-1]
+                lines = chunk.splitlines()
+                if hold_cr:
+                    if lines and chunk and not chunk.endswith(crlf):
+                        pending = lines.pop() + cr
+                    else:
+                        pending = cr
+                elif lines and chunk and not chunk.endswith(crlf):
+                    pending = lines.pop()
+                else:
+                    pending = None
+                yield from lines
+        if pending:
+            if delimiter:
+                yield pending
+            else:
+                yield from pending.splitlines()
 
     def close(self) -> None:
+        if self._async_stream is not None:
+            s, self._async_stream = self._async_stream, None
+            try:
+                s.close()
+            except Exception:
+                pass
         closer, self._closer = self._closer, None
         if closer is not None:
             try:
@@ -1027,7 +1202,12 @@ class Response:
                 await s.aclose()
             except Exception:
                 pass
-        self.close()
+        closer, self._closer = self._closer, None
+        if closer is not None:
+            try:
+                closer()
+            except Exception:
+                pass
 
     @property
     def ok(self) -> _OkDescriptor:
@@ -1132,8 +1312,41 @@ class Response:
         header = self.headers.get("link", "")
         if not header:
             return {}
+        # Split on commas outside `<...>` and quoted strings `"..."`.
+        parts: List[str] = []
+        buf: List[str] = []
+        in_angle = False
+        in_quote = False
+        escaped = False
+        for ch in header:
+            if in_quote:
+                buf.append(ch)
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_quote = False
+                continue
+            if ch == "<" and not in_angle:
+                in_angle = True
+                buf.append(ch)
+            elif ch == ">" and in_angle:
+                in_angle = False
+                buf.append(ch)
+            elif ch == '"' and not in_angle:
+                in_quote = True
+                buf.append(ch)
+            elif ch == "," and not in_angle:
+                parts.append("".join(buf))
+                buf = []
+            else:
+                buf.append(ch)
+        if buf:
+            parts.append("".join(buf))
+
         out: Dict[str, Dict[str, str]] = {}
-        for part in header.split(","):
+        for part in parts:
             seg = part.strip()
             if not seg or not seg.startswith("<") or ">" not in seg:
                 continue
@@ -1151,25 +1364,49 @@ class Response:
     def challenge(self) -> Optional[str]:
         return _challenge.detect(self)
 
-    @property
-    def alt_svc(self) -> Dict[str, str]:
-        """Parse RFC 7838 `Alt-Svc` header (e.g. `h3=":443"; ma=86400`) into `{protocol: authority}`."""
+    def _parse_alt_svc_entries(self) -> Tuple[bool, Dict[str, Tuple[str, Optional[int]]]]:
         raw = self.headers.get("alt-svc", "").strip()
-        if not raw or raw.lower() == "clear":
-            return {}
-        out: Dict[str, str] = {}
+        if not raw:
+            return False, {}
+        if raw.lower() == "clear":
+            return True, {}
+        entries: Dict[str, Tuple[str, Optional[int]]] = {}
         for item in raw.split(","):
             seg = item.strip()
             if not seg:
                 continue
-            proto_part = seg.split(";", 1)[0].strip()
-            if "=" in proto_part:
-                proto, _, auth = proto_part.partition("=")
-                p_clean = proto.strip().lower()
-                a_clean = auth.strip().strip('"')
-                if p_clean and a_clean:
-                    out[p_clean] = a_clean
-        return out
+            segs = [s.strip() for s in seg.split(";")]
+            proto_part = segs[0]
+            if "=" not in proto_part:
+                continue
+            proto, _, auth = proto_part.partition("=")
+            p_clean = proto.strip().lower()
+            a_clean = auth.strip().strip('"')
+            if not p_clean or not a_clean:
+                continue
+            ma_val: Optional[int] = None
+            for param in segs[1:]:
+                if "=" in param:
+                    pk, _, pv = param.partition("=")
+                    if pk.strip().lower() == "ma":
+                        try:
+                            ma_val = int(pv.strip().strip('"'))
+                        except ValueError:
+                            pass
+            entries[p_clean] = (a_clean, ma_val)
+        return False, entries
+
+    @property
+    def alt_svc(self) -> Dict[str, str]:
+        """Parse RFC 7838 `Alt-Svc` header (e.g. `h3=":443"; ma=86400`) into `{protocol: authority}`."""
+        is_clear, entries = self._parse_alt_svc_entries()
+        if is_clear:
+            return {}
+        return {
+            proto: auth
+            for proto, (auth, ma) in entries.items()
+            if ma is None or ma > 0
+        }
 
     def json(self, **kwargs: Any) -> Any:
         return _json.loads(self.text, **kwargs)
@@ -1430,7 +1667,10 @@ class AsyncWebSocket:
 
 def _native_chunks(stream: Any) -> Iterator[bytes]:
     while True:
-        chunk = stream.read_chunk()
+        try:
+            chunk = stream.read_chunk()
+        except RuntimeError as exc:
+            raise _translate_error(exc) from exc
         if chunk is None:
             return
         yield chunk
