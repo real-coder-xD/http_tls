@@ -269,7 +269,7 @@ pub(crate) fn apply_h2_fingerprint(
             b.initial_connection_window_size(v);
         }
         if let Some(v) = cfg.max_frame_size {
-            b.max_frame_size(v);
+            b.max_frame_size(v.clamp(16_384, 16_777_215));
         }
         if let Some(v) = cfg.max_header_list_size {
             b.max_header_list_size(v);
@@ -281,7 +281,8 @@ pub(crate) fn apply_h2_fingerprint(
             b.no_rfc7540_priorities(v);
         }
         if let Some(v) = cfg.initial_stream_id {
-            b.initial_stream_id(v);
+            let safe_sid = (v & 0x7fff_ffff) | 1;
+            b.initial_stream_id(safe_sid);
         }
         if let Some(ref order) = cfg.settings_order {
             let mapped: Vec<SettingId> = order
@@ -319,7 +320,7 @@ pub(crate) fn apply_h2_fingerprint(
         }
         if let Some((dep_id, weight, exclusive)) = cfg.headers_stream_dependency {
             b.headers_stream_dependency(StreamDependency::new(
-                StreamId::from(dep_id),
+                StreamId::from(dep_id & 0x7fff_ffff),
                 weight,
                 exclusive,
             ));
@@ -328,8 +329,8 @@ pub(crate) fn apply_h2_fingerprint(
             let mut pb = Priorities::builder();
             for &(sid, dep_id, weight, exclusive) in prios {
                 pb = pb.push(Priority::new(
-                    StreamId::from(sid),
-                    StreamDependency::new(StreamId::from(dep_id), weight, exclusive),
+                    StreamId::from(sid & 0x7fff_ffff),
+                    StreamDependency::new(StreamId::from(dep_id & 0x7fff_ffff), weight, exclusive),
                 ));
             }
             b.priorities(pb.build());
@@ -452,9 +453,19 @@ async fn resolve_tcp_target(
 ) -> Result<SocketAddr, String> {
     for (dom, addrs) in resolve_entries {
         if dom.eq_ignore_ascii_case(host) {
-            if let Some(&first) = addrs.first() {
-                let p = if first.port() == 0 { port } else { first.port() };
-                return Ok(SocketAddr::new(first.ip(), p));
+            let picked = match prefer_ipv6 {
+                Some(want_v6) => addrs.iter().find(|a| a.is_ipv6() == want_v6).copied(),
+                None => addrs.first().copied(),
+            };
+            if let Some(sa) = picked {
+                let p = if sa.port() == 0 { port } else { sa.port() };
+                return Ok(SocketAddr::new(sa.ip(), p));
+            }
+            if let Some(want_v6) = prefer_ipv6 {
+                return Err(format!(
+                    "[connect] local_address family mismatch in resolve override for '{host}' (expected {})",
+                    if want_v6 { "IPv6" } else { "IPv4" }
+                ));
             }
         }
     }
@@ -724,7 +735,7 @@ fn build_boring_tcp_ctx(
         if verify {
             let store = ffi::SSL_CTX_get_cert_store(raw_ctx);
             if !store.is_null() {
-                load_ca_certs_into_store(store, ca_bundle);
+                load_ca_certs_into_store(store, ca_bundle)?;
             }
         }
         if let Some((cert_pem, key_pem)) = identity_pair {
@@ -796,27 +807,34 @@ async fn open_tcp_ech_single_hop(
         .as_ref()
         .map(|(c, k)| hash_opt_bytes(Some(c)) ^ hash_opt_bytes(Some(k)).rotate_left(17))
         .unwrap_or(0);
-    let ech_hash = hash_opt_bytes(active_ech.as_deref());
-    let ticket_key = format!(
-        "tcp:{}:{}:{}:{}:{:x}:{:x}:{:x}",
-        clean_sni.to_ascii_lowercase(),
-        port,
-        spec.verify,
-        chrome_alps,
-        ca_hash,
-        id_hash,
-        ech_hash
-    );
-    let saved_ticket = ticket_cache
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .get(&ticket_key)
-        .cloned();
+    let make_ticket_key = |ech_opt: Option<&[u8]>| {
+        let ech_hash = hash_opt_bytes(ech_opt);
+        format!(
+            "tcp:{}:{}:{}:{}:{:x}:{:x}:{:x}",
+            clean_sni.to_ascii_lowercase(),
+            port,
+            spec.verify,
+            chrome_alps,
+            ca_hash,
+            id_hash,
+            ech_hash
+        )
+    };
 
     let mut tls_opt: Option<(SslStream<TcpStream>, SocketAddr)> = None;
     let mut last_err = String::new();
 
     for attempt in 0..2 {
+        let ticket_key = make_ticket_key(active_ech.as_deref());
+        let saved_ticket = if attempt == 0 {
+            ticket_cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&ticket_key)
+                .cloned()
+        } else {
+            None
+        };
         let (tcp, remote_sa) = connect_tcp_target(
             clean_sni,
             port,
@@ -837,7 +855,8 @@ async fn open_tcp_ech_single_hop(
 
         if let Some(ref ech_bytes) = active_ech {
             if !ech_bytes.is_empty() {
-                let _ = ssl.set_ech_config_list(ech_bytes);
+                ssl.set_ech_config_list(ech_bytes)
+                    .map_err(|e| format!("[ssl] Invalid ECH config list: {e}"))?;
             }
         }
         if chrome_alps {

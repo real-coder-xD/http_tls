@@ -475,6 +475,9 @@ impl PacketKey for BoringPacketKey {
             )
         };
         if ok != 1 {
+            unsafe {
+                ffi::ERR_clear_error();
+            }
             return Err(CryptoError);
         }
         payload.truncate(out_len);
@@ -784,22 +787,15 @@ impl Drop for BoringQuicClientConfig {
     }
 }
 
-pub(crate) fn load_ca_certs_into_store(store: *mut ffi::X509_STORE, ca_bundle: Option<&[u8]>) {
+pub(crate) fn load_ca_certs_into_store(
+    store: *mut ffi::X509_STORE,
+    ca_bundle: Option<&[u8]>,
+) -> Result<(), String> {
     unsafe {
-        // 1. Load embedded Mozilla WebPKI root certificates (DER)
-        for der in webpki_root_certs::TLS_SERVER_ROOT_CERTS {
-            let mut ptr = der.as_ref().as_ptr();
-            let x509 = ffi::d2i_X509(ptr::null_mut(), &mut ptr, der.as_ref().len() as _);
-            if !x509.is_null() {
-                ffi::X509_STORE_add_cert(store, x509);
-                ffi::X509_free(x509);
-            }
-        }
-        ffi::ERR_clear_error();
-        // 2. Load optional user-provided CA bundle (PEM stack or DER)
         if let Some(raw) = ca_bundle {
+            // Custom CA bundle pins trust exclusively to the supplied CA certs (matching wreq).
             let bio = ffi::BIO_new_mem_buf(raw.as_ptr() as *const c_void, raw.len() as isize);
-            let mut added_pem = false;
+            let mut added = 0usize;
             if !bio.is_null() {
                 loop {
                     let x509 = ffi::PEM_read_bio_X509(bio, ptr::null_mut(), None, ptr::null_mut());
@@ -808,22 +804,38 @@ pub(crate) fn load_ca_certs_into_store(store: *mut ffi::X509_STORE, ca_bundle: O
                     }
                     ffi::X509_STORE_add_cert(store, x509);
                     ffi::X509_free(x509);
-                    added_pem = true;
+                    added += 1;
                 }
                 ffi::BIO_free(bio);
             }
             ffi::ERR_clear_error();
-            if !added_pem {
+            if added == 0 {
                 let mut ptr = raw.as_ptr();
                 let x509 = ffi::d2i_X509(ptr::null_mut(), &mut ptr, raw.len() as _);
                 if !x509.is_null() {
                     ffi::X509_STORE_add_cert(store, x509);
                     ffi::X509_free(x509);
+                    added += 1;
                 }
                 ffi::ERR_clear_error();
             }
+            if added == 0 {
+                return Err("Invalid CA bundle: no valid PEM or DER certificates found".to_string());
+            }
+        } else {
+            // Load embedded Mozilla WebPKI root certificates (DER)
+            for der in webpki_root_certs::TLS_SERVER_ROOT_CERTS {
+                let mut ptr = der.as_ref().as_ptr();
+                let x509 = ffi::d2i_X509(ptr::null_mut(), &mut ptr, der.as_ref().len() as _);
+                if !x509.is_null() {
+                    ffi::X509_STORE_add_cert(store, x509);
+                    ffi::X509_free(x509);
+                }
+            }
+            ffi::ERR_clear_error();
         }
     }
+    Ok(())
 }
 
 pub(crate) fn load_client_identity(ctx: *mut ffi::SSL_CTX, cert_pem: &[u8], key_pem: &[u8]) -> Result<(), String> {
@@ -961,7 +973,10 @@ impl BoringQuicClientConfig {
                 ffi::SSL_CTX_set_verify(ctx, ffi::SSL_VERIFY_PEER, None);
                 let store = ffi::SSL_CTX_get_cert_store(ctx);
                 if !store.is_null() {
-                    load_ca_certs_into_store(store, ca_bundle);
+                    if let Err(e) = load_ca_certs_into_store(store, ca_bundle) {
+                        ffi::SSL_CTX_free(ctx);
+                        return Err(e);
+                    }
                 }
             } else {
                 ffi::SSL_CTX_set_verify(ctx, ffi::SSL_VERIFY_NONE, None);
@@ -975,6 +990,22 @@ impl BoringQuicClientConfig {
                 }
             }
 
+            // Eagerly validate non-empty ECH config list so invalid ECH never downgrades to cleartext SNI
+            if let Some(ref ech_list) = ech_config_list {
+                if !ech_list.is_empty() {
+                    let probe = ffi::SSL_new(ctx);
+                    if !probe.is_null() {
+                        let ok = ffi::SSL_set1_ech_config_list(probe, ech_list.as_ptr(), ech_list.len());
+                        ffi::SSL_free(probe);
+                        if ok != 1 {
+                            let err = last_boring_error();
+                            ffi::SSL_CTX_free(ctx);
+                            return Err(format!("[ssl] Invalid ECH config list: {err}"));
+                        }
+                    }
+                }
+            }
+
             // Optional SSLKEYLOGFILE support (CString owned by BoringSSL SSL_CTX ex_data destructor)
             let want_env_kl = std::env::var("SSLKEYLOGFILE")
                 .map(|v| !v.trim().is_empty())
@@ -984,6 +1015,7 @@ impl BoringQuicClientConfig {
             } else if want_env_kl {
                 ffi::SSL_CTX_set_keylog_callback(ctx, Some(keylog_cb));
             }
+            ffi::ERR_clear_error();
 
             Ok(Self {
                 ctx: ctx_nn,
@@ -1074,7 +1106,13 @@ impl crypto::ClientConfig for BoringQuicClientConfig {
                     if ffi::SSL_set1_ech_config_list(ssl, ech_list.as_ptr(), ech_list.len()) == 1 {
                         real_ech_set = true;
                     } else {
+                        ffi::SSL_set_ex_data(ssl, ex_data_idx(), ptr::null_mut());
+                        ffi::SSL_free(ssl);
+                        drop(Box::from_raw(state_raw));
                         ffi::ERR_clear_error();
+                        return Err(ConnectError::InvalidServerName(
+                            "Invalid ECH config list (refusing cleartext SNI downgrade)".to_string(),
+                        ));
                     }
                 }
             }
@@ -1417,6 +1455,7 @@ impl crypto::Session for BoringQuicSession {
                 ptr::null_mut(),
             ) != 1
             {
+                ffi::ERR_clear_error();
                 return false;
             }
             let res = ffi::EVP_AEAD_CTX_open(
@@ -1432,6 +1471,9 @@ impl crypto::Session for BoringQuicSession {
                 pseudo_packet.len(),
             );
             ffi::EVP_AEAD_CTX_cleanup(&mut ctx);
+            if res != 1 {
+                ffi::ERR_clear_error();
+            }
             res
         };
         ok == 1
@@ -1458,6 +1500,9 @@ impl crypto::Session for BoringQuicSession {
         if ok == 1 {
             Ok(())
         } else {
+            unsafe {
+                ffi::ERR_clear_error();
+            }
             Err(ExportKeyingMaterialError)
         }
     }

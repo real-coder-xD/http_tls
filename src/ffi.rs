@@ -37,6 +37,9 @@ use wreq::ws::message::{CloseCode, CloseFrame, Message};
 // ---------------------------------------------------------------------------
 struct StreamHandle {
     stream: Arc<NativeStream>,
+    /// Keeps the owning `NativeSession` (and its `H3Pool` QUIC endpoint/driver task) alive for the
+    /// lifetime of the stream, especially for one-shot `stream_open` calls without `session_id`.
+    _session: Arc<NativeSession>,
     cancel: Arc<Notify>,
     cancelled: Arc<AtomicBool>,
 }
@@ -196,7 +199,9 @@ pub(crate) fn detect_challenge(
     headers: &HashMap<String, String>,
     text: &str,
 ) -> Option<&'static str> {
-    let server = header_ci(headers, "server").unwrap_or("").to_ascii_lowercase();
+    let server = header_ci(headers, "server")
+        .unwrap_or("")
+        .to_ascii_lowercase();
 
     if header_ci(headers, "cf-mitigated")
         .map(|v| v.eq_ignore_ascii_case("challenge"))
@@ -357,7 +362,12 @@ fn parse_session_config_json(obj: &Map<String, Value>) -> CoreResult<SessionConf
     let headers = str_map_pairs(obj.get("headers"))?;
     let header_order = opt_str_vec(obj, "header_order")?;
 
-    let ca_bundle = load_pem_bytes(obj, "ca_bundle_pem", "ca_bundle_path", Some("ca_bundle_base64"))?;
+    let ca_bundle = load_pem_bytes(
+        obj,
+        "ca_bundle_pem",
+        "ca_bundle_path",
+        Some("ca_bundle_base64"),
+    )?;
     let client_cert = load_pem_bytes(obj, "client_cert_pem", "client_cert_path", None)?;
     let client_key = load_pem_bytes(obj, "client_key_pem", "client_key_path", None)?;
 
@@ -433,17 +443,29 @@ fn parse_session_config_json(obj: &Map<String, Value>) -> CoreResult<SessionConf
         http2_options,
         http2_raw,
         quic_options,
-        http1_only: obj.get("http1_only").and_then(Value::as_bool).unwrap_or(false),
-        http2_only: obj.get("http2_only").and_then(Value::as_bool).unwrap_or(false),
+        http1_only: obj
+            .get("http1_only")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        http2_only: obj
+            .get("http2_only")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         http3: obj.get("http3").and_then(Value::as_bool).unwrap_or(false),
-        http3_only: obj.get("http3_only").and_then(Value::as_bool).unwrap_or(false),
+        http3_only: obj
+            .get("http3_only")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         ech: obj.get("ech").and_then(Value::as_bool).unwrap_or(false),
         ech_doh_url: opt_string(obj, "ech_doh_url"),
         doh_url,
         resolve_entries,
         local_address: opt_string(obj, "local_address"),
         interface: opt_string(obj, "interface"),
-        tls_info: obj.get("tls_info").and_then(Value::as_bool).unwrap_or(false),
+        tls_info: obj
+            .get("tls_info")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         connect_timeout: obj.get("connect_timeout").and_then(Value::as_f64),
         read_timeout: obj.get("read_timeout").and_then(Value::as_f64),
         pool_max_idle_per_host: obj
@@ -452,7 +474,10 @@ fn parse_session_config_json(obj: &Map<String, Value>) -> CoreResult<SessionConf
             .map(|n| n as usize),
         pool_idle_timeout: obj.get("pool_idle_timeout").and_then(Value::as_f64),
         keylog_file: opt_string(obj, "keylog_file"),
-        system_dns: obj.get("system_dns").and_then(Value::as_bool).unwrap_or(false),
+        system_dns: obj
+            .get("system_dns")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         tcp_nodelay: obj.get("tcp_nodelay").and_then(Value::as_bool),
         tcp_keepalive: obj.get("tcp_keepalive").and_then(Value::as_f64),
     })
@@ -529,7 +554,12 @@ fn parse_request_input_json(obj: &Map<String, Value>) -> CoreResult<(RequestInpu
     };
 
     let files = parse_files_json(obj.get("files"))?;
-    let ca_bundle = load_pem_bytes(obj, "ca_bundle_pem", "ca_bundle_path", Some("ca_bundle_base64"))?;
+    let ca_bundle = load_pem_bytes(
+        obj,
+        "ca_bundle_pem",
+        "ca_bundle_path",
+        Some("ca_bundle_base64"),
+    )?;
     let ech_config_list = match opt_string(obj, "ech_config_base64") {
         Some(s) => Some(b64_decode(&s)?),
         None => None,
@@ -554,7 +584,10 @@ fn parse_request_input_json(obj: &Map<String, Value>) -> CoreResult<(RequestInpu
             .get("allow_redirects")
             .or_else(|| obj.get("follow_redirects"))
             .and_then(Value::as_bool),
-        verify: obj.get("verify").and_then(Value::as_bool),
+        verify: obj
+            .get("verify")
+            .or_else(|| obj.get("verify_ssl"))
+            .and_then(Value::as_bool),
         ca_bundle,
         header_order: opt_str_vec(obj, "header_order")?,
         impersonate: opt_string(obj, "impersonate"),
@@ -758,15 +791,16 @@ pub unsafe fn capi_request(request_json: *const c_char) -> *mut c_char {
         let obj = parse_json_obj(raw, false)?;
         let (mut req, force_b64) = parse_request_input_json(&obj)?;
 
-        let session = if let Some(sid) = opt_string(&obj, "session_id").filter(|s| !s.trim().is_empty()) {
-            get_session(&sid)?
-        } else {
-            let mut cfg = parse_session_config_json(&obj)?;
-            // One-shot request already passes headers/impersonate via `req`; keep session defaults clean.
-            cfg.headers.clear();
-            req.impersonate = None;
-            Arc::new(NativeSession::from_config(cfg)?)
-        };
+        let session =
+            if let Some(sid) = opt_string(&obj, "session_id").filter(|s| !s.trim().is_empty()) {
+                get_session(&sid)?
+            } else {
+                let mut cfg = parse_session_config_json(&obj)?;
+                // One-shot request already passes headers/impersonate via `req`; keep session defaults clean.
+                cfg.headers.clear();
+                req.impersonate = None;
+                Arc::new(NativeSession::from_config(cfg)?)
+            };
 
         let resp = session.execute_sync_core(&req)?;
         Ok(response_to_json(&resp, force_b64))
@@ -779,10 +813,7 @@ pub unsafe fn capi_gather(request_json: *const c_char) -> *mut c_char {
     ffi_guard(|| {
         let raw = unsafe { read_c_str(request_json)? };
         let obj = parse_json_obj(raw, false)?;
-        let concurrency = obj
-            .get("concurrency")
-            .and_then(Value::as_u64)
-            .unwrap_or(50) as usize;
+        let concurrency = obj.get("concurrency").and_then(Value::as_u64).unwrap_or(50) as usize;
         let reqs_val = obj
             .get("requests")
             .and_then(Value::as_array)
@@ -795,19 +826,20 @@ pub unsafe fn capi_gather(request_json: *const c_char) -> *mut c_char {
             }));
         }
 
-        let session = if let Some(sid) = opt_string(&obj, "session_id").filter(|s| !s.trim().is_empty()) {
-            get_session(&sid)?
-        } else {
-            let cfg = parse_session_config_json(&obj)?;
-            Arc::new(NativeSession::from_config(cfg)?)
-        };
+        let session =
+            if let Some(sid) = opt_string(&obj, "session_id").filter(|s| !s.trim().is_empty()) {
+                get_session(&sid)?
+            } else {
+                let cfg = parse_session_config_json(&obj)?;
+                Arc::new(NativeSession::from_config(cfg)?)
+            };
 
         let mut inputs = Vec::with_capacity(reqs_val.len());
         let mut b64_flags = Vec::with_capacity(reqs_val.len());
         for item in reqs_val {
-            let ro = item
-                .as_object()
-                .ok_or_else(|| CoreError::value("Each entry in 'requests' must be a JSON object"))?;
+            let ro = item.as_object().ok_or_else(|| {
+                CoreError::value("Each entry in 'requests' must be a JSON object")
+            })?;
             let (inp, b64) = parse_request_input_json(ro)?;
             inputs.push(inp);
             b64_flags.push(b64);
@@ -892,7 +924,10 @@ pub unsafe fn capi_set_cookies(request_json: *const c_char) -> *mut c_char {
             session.delete_cookie_core(&del_name, dom.as_deref(), path.as_deref());
         }
         let top_url = opt_string(&obj, "url").filter(|s| !s.trim().is_empty());
-        if let (Some(raw_cookie), Some(ref url)) = (opt_string(&obj, "raw_cookie"), &top_url) {
+        if let Some(raw_cookie) = opt_string(&obj, "raw_cookie") {
+            let url = top_url
+                .as_deref()
+                .ok_or_else(|| CoreError::value("raw_cookie requires a top-level 'url'"))?;
             session.add_raw_cookie_core(&raw_cookie, url);
         }
         if let Some(cookies_val) = obj.get("cookies").filter(|v| !v.is_null()) {
@@ -914,8 +949,20 @@ pub unsafe fn capi_set_cookies(request_json: *const c_char) -> *mut c_char {
 
                     if let Some(ref dom) = domain {
                         let clean_dom = dom.trim().trim_start_matches('.');
-                        let raw_ip = clean_dom.trim_start_matches('[').trim_end_matches(']');
-                        if raw_ip.parse::<std::net::IpAddr>().is_ok() {
+                        let clean_host = if let Some(rest) = clean_dom.strip_prefix('[') {
+                            rest.split(']').next().unwrap_or(rest)
+                        } else if clean_dom.parse::<std::net::IpAddr>().is_ok() {
+                            clean_dom
+                        } else if let Some((h, p)) = clean_dom.rsplit_once(':') {
+                            if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) {
+                                h
+                            } else {
+                                clean_dom
+                            }
+                        } else {
+                            clean_dom
+                        };
+                        if let Ok(parsed_ip) = clean_host.parse::<std::net::IpAddr>() {
                             let cpath_owned = match path.as_deref() {
                                 Some(p) if !p.trim().is_empty() => {
                                     let pt = p.trim();
@@ -935,20 +982,27 @@ pub unsafe fn capi_set_cookies(request_json: *const c_char) -> *mut c_char {
                             if http_only {
                                 raw.push_str("; HttpOnly");
                             }
-                            let scheme = if secure { "https" } else { "http" };
-                            let host_part = if raw_ip.contains(':') {
-                                format!("[{raw_ip}]")
+                            let host_part = if matches!(parsed_ip, std::net::IpAddr::V6(_)) {
+                                format!("[{clean_host}]")
                             } else {
-                                raw_ip.to_string()
+                                clean_host.to_string()
                             };
-                            let u = entry_url
-                                .unwrap_or_else(|| format!("{scheme}://{host_part}{cpath}"));
+                            let synth_url = format!("https://{host_part}{cpath}");
+                            let u = match entry_url {
+                                Some(eu)
+                                    if !secure
+                                        || eu.to_ascii_lowercase().starts_with("https://") =>
+                                {
+                                    eu
+                                }
+                                _ => synth_url,
+                            };
                             session.add_raw_cookie_core(&raw, &u);
                         } else {
                             session.set_cookie_core(
                                 &name,
                                 &value,
-                                Some(clean_dom),
+                                Some(clean_host),
                                 path.as_deref(),
                                 secure,
                                 http_only,
@@ -1087,10 +1141,9 @@ pub fn capi_destroy_all_sessions() -> *mut c_char {
         if !drained_streams.is_empty() || !drained_ws.is_empty() {
             runtime().block_on(async move {
                 for st in drained_streams {
-                    let _ = tokio::time::timeout(
-                        Duration::from_millis(250),
-                        async { st.stream.inner.lock().await.take(); },
-                    )
+                    let _ = tokio::time::timeout(Duration::from_millis(250), async {
+                        st.stream.inner.lock().await.take();
+                    })
                     .await;
                 }
                 for ws in drained_ws {
@@ -1147,16 +1200,15 @@ pub unsafe fn capi_stream_open(request_json: *const c_char) -> *mut c_char {
         let obj = parse_json_obj(raw, false)?;
         let (mut req, _) = parse_request_input_json(&obj)?;
 
-        let session = if let Some(sid) =
-            opt_string(&obj, "session_id").filter(|s| !s.trim().is_empty())
-        {
-            get_session(&sid)?
-        } else {
-            let mut cfg = parse_session_config_json(&obj)?;
-            cfg.headers.clear();
-            req.impersonate = None;
-            Arc::new(NativeSession::from_config(cfg)?)
-        };
+        let session =
+            if let Some(sid) = opt_string(&obj, "session_id").filter(|s| !s.trim().is_empty()) {
+                get_session(&sid)?
+            } else {
+                let mut cfg = parse_session_config_json(&obj)?;
+                cfg.headers.clear();
+                req.impersonate = None;
+                Arc::new(NativeSession::from_config(cfg)?)
+            };
 
         let st = Arc::new(session.execute_stream_sync_core(&req)?);
         let stream_id = next_handle_id("st");
@@ -1197,6 +1249,7 @@ pub unsafe fn capi_stream_open(request_json: *const c_char) -> *mut c_char {
         });
         let handle = Arc::new(StreamHandle {
             stream: st,
+            _session: session,
             cancel: Arc::new(Notify::new()),
             cancelled: Arc::new(AtomicBool::new(false)),
         });
@@ -1329,24 +1382,31 @@ pub unsafe fn capi_ws_connect(request_json: *const c_char) -> *mut c_char {
     ffi_guard(|| {
         let raw = unsafe { read_c_str(request_json)? };
         let obj = parse_json_obj(raw, false)?;
-        let url = opt_string(&obj, "url")
-            .ok_or_else(|| CoreError::value("ws_connect requires 'url'"))?;
+        let url =
+            opt_string(&obj, "url").ok_or_else(|| CoreError::value("ws_connect requires 'url'"))?;
         let headers = str_map_pairs(obj.get("headers"))?;
         let proxy = opt_string(&obj, "proxy");
-        let verify = obj.get("verify").and_then(Value::as_bool);
+        let verify = obj
+            .get("verify")
+            .or_else(|| obj.get("verify_ssl"))
+            .and_then(Value::as_bool);
         let timeout = obj.get("timeout").and_then(Value::as_f64);
-        let ca_bundle = load_pem_bytes(&obj, "ca_bundle_pem", "ca_bundle_path", Some("ca_bundle_base64"))?;
+        let ca_bundle = load_pem_bytes(
+            &obj,
+            "ca_bundle_pem",
+            "ca_bundle_path",
+            Some("ca_bundle_base64"),
+        )?;
         let impersonate = opt_string(&obj, "impersonate").filter(|s| !s.trim().is_empty());
 
-        let (session, req_impersonate) = if let Some(sid) =
-            opt_string(&obj, "session_id").filter(|s| !s.trim().is_empty())
-        {
-            (get_session(&sid)?, impersonate.as_deref())
-        } else {
-            let mut cfg = parse_session_config_json(&obj)?;
-            cfg.headers.clear();
-            (Arc::new(NativeSession::from_config(cfg)?), None)
-        };
+        let (session, req_impersonate) =
+            if let Some(sid) = opt_string(&obj, "session_id").filter(|s| !s.trim().is_empty()) {
+                (get_session(&sid)?, impersonate.as_deref())
+            } else {
+                let mut cfg = parse_session_config_json(&obj)?;
+                cfg.headers.clear();
+                (Arc::new(NativeSession::from_config(cfg)?), None)
+            };
 
         let (status_code, resp_headers, protocol, ws) = session.ws_connect_sync_core(
             &url,
@@ -1613,7 +1673,9 @@ pub unsafe fn capi_extract(request_json: *const c_char) -> *mut c_char {
             .or_else(|| opt_string(&obj, "html"))
             .or_else(|| opt_string(&obj, "text"))
             .or_else(|| opt_string(&obj, "body"))
-            .ok_or_else(|| CoreError::value("extract requires 'content' (or 'html'/'text'/'body')"))?;
+            .ok_or_else(|| {
+                CoreError::value("extract requires 'content' (or 'html'/'text'/'body')")
+            })?;
         let first = obj.get("first").and_then(Value::as_bool).unwrap_or(false);
 
         if let Some(sel) = opt_string(&obj, "css") {
@@ -1730,23 +1792,24 @@ mod tests {
 
     #[test]
     fn test_ja3_and_akamai_parsers() {
-        let tls = parse_ja3_to_tls_json(
-            "771,4865-4866-4867-49195-49199,0-23-65281,4588-29-23-24,0",
-        )
-        .unwrap();
-        assert_eq!(tls.get("min_tls_version").and_then(Value::as_str), Some("1.2"));
+        let tls =
+            parse_ja3_to_tls_json("771,4865-4866-4867-49195-49199,0-23-65281,4588-29-23-24,0")
+                .unwrap();
+        assert_eq!(
+            tls.get("min_tls_version").and_then(Value::as_str),
+            Some("1.2")
+        );
         assert!(tls
             .get("curves_list")
             .and_then(Value::as_str)
             .unwrap()
             .contains("X25519MLKEM768"));
 
-        let h2 = parse_akamai_h2_to_http2_json(
-            "1:65536;2:0;4:6291456;6:262144|15663105|0|m,a,s,p",
-        )
-        .unwrap();
+        let h2 = parse_akamai_h2_to_http2_json("1:65536;2:0;4:6291456;6:262144|15663105|0|m,a,s,p")
+            .unwrap();
         assert_eq!(
-            h2.get("initial_connection_window_size").and_then(Value::as_u64),
+            h2.get("initial_connection_window_size")
+                .and_then(Value::as_u64),
             Some(15663105 + 65535)
         );
     }
@@ -1755,10 +1818,8 @@ mod tests {
     fn test_ffi_extract_css_xpath_json_regex_between() {
         unsafe {
             let html = r#"<html><body><h1>Title</h1><h2>Sub</h2><a class="buy" href="/item/42">Buy $19.99</a></body></html>"#;
-            let q = CString::new(
-                json!({"html": html, "css": "h1::text, h2::text"}).to_string(),
-            )
-            .unwrap();
+            let q = CString::new(json!({"html": html, "css": "h1::text, h2::text"}).to_string())
+                .unwrap();
             let ptr = capi_extract(q.as_ptr());
             let out: Value = serde_json::from_str(CStr::from_ptr(ptr).to_str().unwrap()).unwrap();
             capi_free_string(ptr);
@@ -1766,7 +1827,8 @@ mod tests {
             assert_eq!(out["result"], json!(["Title", "Sub"]));
 
             let qx = CString::new(
-                json!({"html": html, "xpath": "//a[@class='buy']/@href", "first": true}).to_string(),
+                json!({"html": html, "xpath": "//a[@class='buy']/@href", "first": true})
+                    .to_string(),
             )
             .unwrap();
             let ptr2 = capi_extract(qx.as_ptr());
@@ -1821,16 +1883,18 @@ mod tests {
         assert!(parse_quic_options_json(&json!({"max_field_section_size": 100})).is_err());
 
         // 3. RawHttp2Config parsed from Akamai H2 string and applied to http2::client::Builder
-        let ak_map = parse_akamai_h2_to_http2_json(
-            "1:65536;2:0;4:6291456;6:262144|15663105|0|m,a,s,p",
-        )
-        .unwrap();
+        let ak_map =
+            parse_akamai_h2_to_http2_json("1:65536;2:0;4:6291456;6:262144|15663105|0|m,a,s,p")
+                .unwrap();
         let (_h2_opts, raw_h2) = parse_http2_options_json(&Value::Object(ak_map)).unwrap();
         assert_eq!(raw_h2.header_table_size, Some(65_536));
         assert_eq!(raw_h2.enable_push, Some(false));
         assert_eq!(raw_h2.initial_window_size, Some(6_291_456));
         assert_eq!(raw_h2.max_header_list_size, Some(262_144));
-        assert_eq!(raw_h2.initial_connection_window_size, Some(15_663_105 + 65_535));
+        assert_eq!(
+            raw_h2.initial_connection_window_size,
+            Some(15_663_105 + 65_535)
+        );
         assert_eq!(raw_h2.settings_order, Some(vec![1, 2, 4, 6]));
         assert_eq!(raw_h2.headers_pseudo_order, Some(vec![0, 1, 2, 3]));
 

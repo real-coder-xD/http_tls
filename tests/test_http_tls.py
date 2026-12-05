@@ -1032,3 +1032,193 @@ def test_bugfix_regressions_python_and_rust(http_server):
         _parse_headers([": empty"])
 
 
+def test_second_pass_bugfix_regressions(http_server):
+    import asyncio
+    from http_tls import Session, AsyncSession, Limits, DigestAuth, MockTransport
+    from http_tls.challenge import detect as detect_challenge
+    from http_tls.models import _extract_proxy
+    from http_tls.solvers import _format_playwright_proxy, infer_impersonate_from_user_agent
+
+    local_server, _ = http_server
+
+    # 1. Multi-byte UTF-8 CSS queries must never panic in Rust is_xpath_query
+    doc = http_tls.Response(
+        200,
+        {"Content-Type": "text/html; charset=utf-8"},
+        "https://utf8.test/",
+        text='<div class="café"><p data-label="Giá">Giá 100</p></div><a>No</a><a href="">Empty</a>',
+    )
+    assert doc.find("div.café") is not None
+    assert doc.find('p[data-label="Giá"]::text') == "Giá 100"
+    assert doc.xpath("//a[@href = '']/text()") == ["Empty"]
+    assert doc.xpath("//a[@href != 'x']/text()") == ["Empty"]
+
+    # 2. Protocol & ECH strictness + HTTP/2 bounds + QUIC explicit None
+    with Session(http3_only=True) as s_h3:
+        with pytest.raises(ValueError, match="http3_only"):
+            s_h3.get(f"{local_server}/echo", http3=False)
+
+    with Session(http1_only=True) as s_h1:
+        with pytest.raises((ValueError, http_tls.RequestException), match="ech_config_list"):
+            s_h1.get(f"{local_server}/echo", ech_config_list=b"\x00\x01\x02\x03")
+
+    with pytest.raises(ValueError, match="max_frame_size"):
+        Session(http2_options={"max_frame_size": 1000})
+    with pytest.raises(ValueError, match="initial_stream_id"):
+        Session(http2_options={"initial_stream_id": 2})
+    with Session(quic_options={"send_grease": True, "receive_window": None}) as s_q:
+        assert s_q is not None
+
+    # 3. DigestAuth: no double params, escaped quotes in realm, auth-int dict body
+    seen_digest_reqs = []
+
+    def digest_handler(req):
+        seen_digest_reqs.append(req)
+        if "Authorization" not in req["headers"]:
+            return {
+                "status_code": 401,
+                "headers": {
+                    "WWW-Authenticate": 'Digest realm="my \\"quoted\\" realm", nonce="abc123", qop="auth,auth-int"'
+                },
+                "content": b"unauthorized",
+            }
+        return {"status_code": 200, "json": {"auth": req["headers"]["Authorization"], "url": req["url"]}}
+
+    mt_digest = MockTransport(digest_handler)
+    with Session(
+        base_url="https://digest.test",
+        params={"api_key": "abc"},
+        auth=DigestAuth("u", "p"),
+        transport=mt_digest,
+    ) as sd:
+        r_d = sd.post("/items#frag", data={"k": "v"})
+        assert r_d.status_code == 200
+        assert r_d.json()["url"].count("api_key=abc") == 1
+        assert '#frag' in r_d.json()["url"]
+        assert 'realm="my \\"quoted\\" realm"' in r_d.json()["auth"]
+
+    # 4. solve_challenge must NOT treat benign document.cookie probe on Cloudflare 403 as solved
+    solver_calls = []
+
+    def fake_solver(url, resp):
+        solver_calls.append(url)
+        return {"cookies": [{"name": "cf_clearance", "value": "real_tok", "domain": "cf.test", "path": "/"}]}
+
+    def cf_handler(req):
+        if (req["cookies"] or {}).get("cf_clearance") == "real_tok":
+            return {"status_code": 200, "content": b"passed"}
+        return {
+            "status_code": 403,
+            "headers": {"Server": "cloudflare", "CF-Mitigated": "challenge"},
+            "content": b'<title>Just a moment...</title><script>document.cookie="cookietest=1; path=/";</script>',
+        }
+
+    with Session(transport=MockTransport(cf_handler), solver=fake_solver, retries=1, retry_on_challenge=True) as scf:
+        r_cf = scf.get("https://cf.test/protected")
+        assert r_cf.status_code == 200
+        assert r_cf.text == "passed"
+        assert len(solver_calls) == 1
+
+    # 5. Alt-Svc scheme & port isolation + duplicate priority preservation
+    r_dup_alt = http_tls.Response(
+        200,
+        {"Alt-Svc": 'h3=":8443"; ma=3600, h3=":443"; ma=3600'},
+        "https://alt.test/",
+        content=b"",
+    )
+    assert r_dup_alt.alt_svc["h3"] == ":8443"
+
+    with Session() as s_alt:
+        s_alt._record_alt_svc(
+            http_tls.Response(200, {"Alt-Svc": 'h3=":443"; ma=3600'}, "http://plain.test/", content=b"")
+        )
+        assert s_alt._lookup_alt_svc_h3("https://plain.test/") == (False, None)
+        s_alt._record_alt_svc(
+            http_tls.Response(200, {"Alt-Svc": 'h3=":8443"; ma=3600'}, "https://port.test:8443/", content=b"")
+        )
+        assert s_alt._lookup_alt_svc_h3("https://port.test/") == (False, None)
+        assert s_alt._lookup_alt_svc_h3("https://port.test:8443/") == (True, 8443)
+
+    # 6. Scheme-aware _extract_proxy
+    pmap = {"http": "http://p-http:8080", "https": "http://p-https:8443"}
+    assert _extract_proxy(None, pmap, url="http://a.test/") == "http://p-http:8080"
+    assert _extract_proxy(None, pmap, url="https://a.test/") == "http://p-https:8443"
+
+    # 7. iter_lines preserves Unicode line separator across chunk boundary & Response.links quoted semicolon
+    r_uni = http_tls.Response(200, {}, "https://u.test/", content="foo\u2028bar".encode("utf-8"))
+    assert list(r_uni.iter_lines(chunk_size=4, decode_unicode=True)) == ["foo", "bar"]
+
+    r_lnk = http_tls.Response(
+        200,
+        {"Link": '<https://a.test/doc>; rel="alternate"; type="text/html; charset=utf-8"'},
+        "https://a.test/",
+        content=b"",
+    )
+    assert r_lnk.links["alternate"]["type"] == "text/html; charset=utf-8"
+
+    # 8. MockTransport domain-scoped cookie isolation
+    seen_cookies = []
+    mt_ck = MockTransport(lambda req: (seen_cookies.append(dict(req["cookies"] or {})), {"status_code": 200, "content": b"ok"})[1])
+    with Session(transport=mt_ck) as sck:
+        sck.cookies.set("secret", "1", domain="only-a.test")
+        sck.get("https://only-a.test/")
+        sck.get("https://evil-b.test/")
+    assert seen_cookies[0].get("secret") == "1"
+    assert "secret" not in seen_cookies[1]
+
+    # 9. Playwright proxy IPv6 + socks5h + percent-decoded creds + UA platform suffix + Limits(0) + plain dict challenge
+    assert _format_playwright_proxy("socks5h://u%401:p%3A2@[::1]:1080") == {
+        "server": "socks5://[::1]:1080",
+        "username": "u@1",
+        "password": "p:2",
+    }
+    assert infer_impersonate_from_user_agent(
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+    ) == "chrome_134_linux"
+    assert infer_impersonate_from_user_agent(
+        "Mozilla/5.0 (X11; Linux x86_64; rv:147.0) Gecko/20100101 Firefox/147.0"
+    ) == "firefox_147_linux"
+    assert infer_impersonate_from_user_agent(
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36 Edg/145.0.0.0"
+    ) == "edge_145_macos"
+
+    import http_tls.requests as _req_mod
+    lim0 = Limits(max_keepalive_connections=0, max_connections=10)
+    captured_pool: dict = {}
+    orig_rust_session = _req_mod._RustSession
+
+    def _spy_rust_session(*args, **kwargs):
+        captured_pool["pool_max_idle_per_host"] = kwargs.get("pool_max_idle_per_host")
+        return orig_rust_session(*args, **kwargs)
+
+    _req_mod._RustSession = _spy_rust_session
+    try:
+        with Session(limits=lim0):
+            assert captured_pool["pool_max_idle_per_host"] == 0
+    finally:
+        _req_mod._RustSession = orig_rust_session
+
+    class _PlainResp:
+        status_code = 403
+        headers = {"X-DataDome": "protected"}
+        text = "datadome"
+        url = "https://dd.test/"
+
+    det = detect_challenge(_PlainResp())
+    assert det == "datadome"
+
+    async def _check_async_digest():
+        async with AsyncSession(
+            base_url="https://digest.test",
+            params={"api_key": "abc"},
+            auth=DigestAuth("u", "p"),
+            transport=mt_digest,
+        ) as asd:
+            ra = await asd.get("/async")
+            assert ra.status_code == 200
+            assert ra.json()["url"].count("api_key=abc") == 1
+
+    asyncio.run(_check_async_digest())
+
+
+

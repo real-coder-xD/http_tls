@@ -20,6 +20,7 @@ import time as _time
 from typing import Any, AsyncIterator, Callable, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 from urllib.parse import urlencode, urljoin, urlparse, urlunparse
 
+from http_tls import challenge as _challenge
 from http_tls.auth import AuthBase, BasicAuth, BearerAuth, DigestAuth
 from http_tls.exceptions import (
     ConnectTimeout,
@@ -153,7 +154,11 @@ class Session:
         )
         if limits is not None:
             if pool_max_idle_per_host is None:
-                pool_max_idle_per_host = limits.max_keepalive_connections or limits.max_connections
+                pool_max_idle_per_host = (
+                    limits.max_keepalive_connections
+                    if limits.max_keepalive_connections is not None
+                    else limits.max_connections
+                )
             if pool_idle_timeout is None and limits.keepalive_expiry is not None:
                 pool_idle_timeout = limits.keepalive_expiry
 
@@ -197,6 +202,7 @@ class Session:
             and not tls_options
         )
         self.alt_svc_cache: Dict[str, Dict[str, str]] = {}
+        self._alt_svc_by_origin: Dict[Tuple[str, int], Dict[str, str]] = {}
         self._alt_svc_expiry: Dict[Tuple[str, int], Dict[str, float]] = {}
         self.proxies_pool: List[str] = list(proxies_pool) if proxies_pool else []
         self._proxy_idx = 0
@@ -317,14 +323,20 @@ class Session:
         if "alt-svc" not in resp.headers:
             return
         parsed_u = urlparse(resp.url)
+        # RFC 7838 H3 upgrade only applies to HTTPS origins (never bleed http:// into https://).
+        if parsed_u.scheme.lower() != "https":
+            return
         host = (parsed_u.hostname or "").lower()
         if not host:
             return
-        port = parsed_u.port or (443 if parsed_u.scheme == "https" else 80)
+        port = parsed_u.port or 443
+        origin_key = (host, port)
         is_clear, entries = resp._parse_alt_svc_entries()
         if is_clear:
-            self.alt_svc_cache.pop(host, None)
-            self._alt_svc_expiry.pop((host, port), None)
+            self._alt_svc_by_origin.pop(origin_key, None)
+            self._alt_svc_expiry.pop(origin_key, None)
+            if port == 443:
+                self.alt_svc_cache.pop(host, None)
             return
         now = _time.monotonic()
         active_map: Dict[str, str] = {}
@@ -335,24 +347,31 @@ class Session:
             active_map[proto] = authority
             exp_map[proto] = now + (float(ma) if ma is not None else 86400.0)
         if active_map:
-            self.alt_svc_cache[host] = active_map
-            self._alt_svc_expiry[(host, port)] = exp_map
+            self._alt_svc_by_origin[origin_key] = active_map
+            self._alt_svc_expiry[origin_key] = exp_map
+            if port == 443:
+                self.alt_svc_cache[host] = active_map
         else:
-            self.alt_svc_cache.pop(host, None)
-            self._alt_svc_expiry.pop((host, port), None)
+            self._alt_svc_by_origin.pop(origin_key, None)
+            self._alt_svc_expiry.pop(origin_key, None)
+            if port == 443:
+                self.alt_svc_cache.pop(host, None)
 
     def _lookup_alt_svc_h3(self, url: str) -> Tuple[bool, Optional[int]]:
-        if not self.alt_svc_cache or not url.startswith("https://"):
+        if not url.startswith("https://"):
             return False, None
         parsed_u = urlparse(url)
         host = (parsed_u.hostname or "").lower()
         if not host:
             return False, None
         req_port = parsed_u.port or 443
-        alt = self.alt_svc_cache.get(host)
+        origin_key = (host, req_port)
+        alt = self._alt_svc_by_origin.get(origin_key)
+        if alt is None and req_port == 443:
+            alt = self.alt_svc_cache.get(host)
         if not alt:
             return False, None
-        exp_map = self._alt_svc_expiry.get((host, req_port))
+        exp_map = self._alt_svc_expiry.get(origin_key)
         now = _time.monotonic()
         authority: Optional[str] = None
         for proto in ("h3", "h3-29"):
@@ -364,7 +383,10 @@ class Session:
                 authority = alt[proto]
                 break
         if not alt:
-            self.alt_svc_cache.pop(host, None)
+            self._alt_svc_by_origin.pop(origin_key, None)
+            self._alt_svc_expiry.pop(origin_key, None)
+            if req_port == 443:
+                self.alt_svc_cache.pop(host, None)
             return False, None
         if not authority:
             return False, None
@@ -618,6 +640,70 @@ class Session:
         """Clear recorded HAR entries."""
         self.har_entries.clear()
 
+    @staticmethod
+    def _append_query_before_fragment(url: str, qs: str) -> str:
+        if not qs:
+            return url
+        base, hash_sep, frag = url.partition("#")
+        sep = "&" if "?" in base else "?"
+        return f"{base}{sep}{qs}{hash_sep}{frag}"
+
+    @staticmethod
+    def _encode_digest_body(data: Any, json_obj: Any) -> bytes:
+        if isinstance(data, (bytes, bytearray)):
+            return bytes(data)
+        if isinstance(data, str):
+            return data.encode("utf-8")
+        if isinstance(data, dict):
+            return urlencode(data, doseq=True).encode("utf-8")
+        if json_obj is not None:
+            return _json.dumps(json_obj).encode("utf-8")
+        return b""
+
+    def _cookies_for_mock_url(self, url: str, extra: Optional[Dict[str, str]]) -> Optional[Dict[str, str]]:
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower()
+        path = parsed.path or "/"
+        out: Dict[str, str] = {}
+        out.update(self.cookies._unscoped)
+        if host:
+            out.update(self.cookies.get_dict(domain=host, path=path))
+        if extra:
+            out.update(extra)
+        return out or None
+
+    @staticmethod
+    def _inline_satisfies_challenge(inline: Dict[str, str], resp: Response, has_external_solver: bool) -> bool:
+        if not inline:
+            return False
+        provider = resp.challenge
+        if has_external_solver and provider in _challenge.CLEARANCE_COOKIES:
+            expected = tuple(c.lower() for c in _challenge.CLEARANCE_COOKIES[provider])
+            return any(
+                k.lower() == p or k.lower().startswith(p)
+                for k in inline
+                for p in expected
+            )
+        return True
+
+    def _prepare_digest_retry_target(
+        self,
+        full_url: str,
+        resp_url: str,
+        params: Optional[Dict[str, Any]],
+    ) -> str:
+        retry_url = resp_url or full_url
+        # If the server/transport returned the bare URL without query params we intended to send,
+        # bake merged params into retry_url once so DigestAuth signs the exact wire URI.
+        if retry_url == full_url and (self.params or params):
+            mp: Dict[Any, Any] = dict(self.params)
+            if params:
+                mp.update(params)
+            filtered = [(str(k), v) for k, v in mp.items() if v is not None]
+            if filtered:
+                retry_url = self._append_query_before_fragment(retry_url, urlencode(filtered, doseq=True))
+        return retry_url
+
     def solve_challenge(self, url_or_resp: Union[str, Response]) -> bool:
         """Attempt to solve an anti-bot challenge via inline JS extraction, custom `solver`, or `flare_solverr_url`."""
         if isinstance(url_or_resp, Response):
@@ -627,8 +713,9 @@ class Session:
             target_url = self._resolve_url(url_or_resp)
             resp = self.get(target_url)
 
+        has_ext = self.solver is not None or bool(self.flare_solverr_url)
         inline = _try_extract_inline_cookie(resp.text)
-        if inline:
+        if self._inline_satisfies_challenge(inline, resp, has_ext):
             host = (urlparse(target_url).hostname or "").lower()
             is_https = target_url.lower().startswith("https://")
             for k, v in inline.items():
@@ -649,11 +736,12 @@ class Session:
                 return bool(state.get("cookies") or state.get("headers") or state.get("user_agent"))
 
         if self.flare_solverr_url:
+            eff_proxy = resp.proxy or _extract_proxy(None, self.proxies, url=target_url)
+            fs_payload: Dict[str, Any] = {"cmd": "request.get", "url": target_url, "maxTimeout": 60000}
+            if eff_proxy:
+                fs_payload["proxy"] = {"url": eff_proxy}
             with Session(timeout=max(65.0, self.timeout)) as helper:
-                fs_resp = helper.post(
-                    self.flare_solverr_url,
-                    json={"cmd": "request.get", "url": target_url, "maxTimeout": 60000},
-                )
+                fs_resp = helper.post(self.flare_solverr_url, json=fs_payload)
             if fs_resp.status_code == 200:
                 payload = fs_resp.json()
                 if payload.get("status", "ok") == "ok":
@@ -693,7 +781,7 @@ class Session:
 
         auth_obj = _coerce_auth(common_kwargs.get("auth", self.auth))
         native_specs: List[Dict[str, Any]] = []
-        meta_list: List[Tuple[str, str, Optional[Dict[str, str]]]] = []
+        meta_list: List[Tuple[str, str, Optional[Dict[str, str]], Optional[str]]] = []
 
         for item in urls_or_specs:
             if isinstance(item, str):
@@ -743,7 +831,7 @@ class Session:
                 ech_config_list=spec.get("ech_config_list"),
             )
             native_specs.append(args)
-            meta_list.append((method, full_url, args.get("headers")))
+            meta_list.append((method, full_url, args.get("headers"), args.get("proxy")))
 
         try:
             natives = self._session.gather(native_specs, concurrency=max(1, concurrency))
@@ -751,8 +839,9 @@ class Session:
             raise _translate_error(exc) from exc
 
         out: List[Response] = []
-        for (m, u, h), nat in zip(meta_list, natives):
+        for (m, u, h, eff_px), nat in zip(meta_list, natives):
             resp = self._wrap_native(nat, stream=False, is_async=False)
+            resp.proxy = eff_px
             self._record_har_entry(m, u, h, resp)
             if self.event_hooks["response"]:
                 self._run_sync_hooks("response", resp)
@@ -781,33 +870,30 @@ class Session:
         http3: Optional[bool] = None,
         ech: Optional[bool] = None,
         ech_config_list: Optional[bytes] = None,
+        include_session_params: bool = True,
     ) -> Dict[str, Any]:
         merged_hdrs = CaseInsensitiveDict(self.headers)
         if headers:
             merged_hdrs.update(headers)
+        if auth_obj is not None and not isinstance(auth_obj, DigestAuth):
+            auth_obj.apply(merged_hdrs)  # type: ignore[arg-type]
         req_headers = dict(merged_hdrs.items())
 
         merged_params: Optional[Dict[str, str]] = None
-        if self.params or params:
-            mp: Dict[Any, Any] = dict(self.params)
+        if (include_session_params and self.params) or params:
+            mp: Dict[Any, Any] = dict(self.params) if include_session_params else {}
             if params:
                 mp.update(params)
             filtered = [(str(k), v) for k, v in mp.items() if v is not None]
             has_multi = any(isinstance(v, (list, tuple)) for _, v in filtered)
             if has_multi:
-                qs = urlencode(filtered, doseq=True)
-                if qs:
-                    sep = "&" if "?" in url else "?"
-                    url = f"{url}{sep}{qs}"
+                url = self._append_query_before_fragment(url, urlencode(filtered, doseq=True))
             elif filtered:
                 merged_params = {k: str(v) for k, v in filtered}
 
         req_cookies = self.cookies.unscoped_for_url(url, cookies)
 
-        if auth_obj is not None and not isinstance(auth_obj, DigestAuth):
-            auth_obj.apply(req_headers)
-
-        actual_proxy = _extract_proxy(proxy, proxies) or _extract_proxy(None, self.proxies)
+        actual_proxy = _extract_proxy(proxy, proxies, url=url) or _extract_proxy(None, self.proxies, url=url)
         if timeout is None:
             actual_timeout = self.timeout
         else:
@@ -972,21 +1058,43 @@ class Session:
             for attempt in range(max_attempts):
                 merged_cid = CaseInsensitiveDict(self.headers)
                 merged_cid.update(req_headers)
-                merged_hdrs = dict(merged_cid.items())
                 if auth_obj is not None and not isinstance(auth_obj, DigestAuth):
-                    auth_obj.apply(merged_hdrs)
+                    auth_obj.apply(merged_cid)  # type: ignore[arg-type]
                 resp = self.transport.handle_request(
                     {
                         "method": method.upper(),
                         "url": full_url,
-                        "headers": merged_hdrs,
+                        "headers": dict(merged_cid.items()),
                         "params": {**self.params, **(params or {})} or None,
-                        "cookies": {**dict(self.cookies), **(cookies or {})} or None,
+                        "cookies": self._cookies_for_mock_url(full_url, cookies),
                         "data": data,
                         "json": json,
                     }
                 )
+                if isinstance(auth_obj, DigestAuth) and resp.status_code == 401:
+                    chal = auth_obj.parse_challenge(resp.headers.get("www-authenticate", ""))
+                    if chal is not None:
+                        retry_url = self._prepare_digest_retry_target(full_url, resp.url, params)
+                        merged_cid["Authorization"] = auth_obj.build_header(
+                            method, retry_url, chal, body=self._encode_digest_body(data, json)
+                        )
+                        resp = self.transport.handle_request(
+                            {
+                                "method": method.upper(),
+                                "url": retry_url,
+                                "headers": dict(merged_cid.items()),
+                                "params": None,
+                                "cookies": self._cookies_for_mock_url(retry_url, cookies),
+                                "data": data,
+                                "json": json,
+                            }
+                        )
                 if attempt + 1 < max_attempts and self._should_retry_resp(resp):
+                    if self.retry_on_challenge and (resp.challenge is not None or _try_extract_inline_cookie(resp.text)):
+                        try:
+                            self.solve_challenge(resp)
+                        except Exception:
+                            pass
                     _time.sleep(self._backoff_delay(attempt))
                     continue
                 break
@@ -1030,39 +1138,43 @@ class Session:
                     call = self._session.request_stream if stream else self._session.request
                     resp = self._wrap_native(call(**args), stream=stream, is_async=False)
 
-                resp.proxy = attempt_proxy or _extract_proxy(None, proxies) or _extract_proxy(None, self.proxies)
+                resp.proxy = (
+                    attempt_proxy
+                    or _extract_proxy(None, proxies, url=full_url)
+                    or _extract_proxy(None, self.proxies, url=full_url)
+                )
 
                 # RFC 7616 DigestAuth automatic 401 handshake
                 if isinstance(auth_obj, DigestAuth) and resp.status_code == 401:
                     www = resp.headers.get("www-authenticate", "")
                     chal = auth_obj.parse_challenge(www)
                     if chal is not None:
-                        retry_url = resp.url or full_url
-                        retry_params = None if resp.url and resp.url != full_url else params
+                        retry_url = self._prepare_digest_retry_target(full_url, resp.url, params)
                         if stream:
                             resp.close()
                         digest_hdrs = dict(req_headers)
-                        body_bytes = (
-                            data if isinstance(data, bytes)
-                            else data.encode("utf-8") if isinstance(data, str)
-                            else _json.dumps(json).encode("utf-8") if json is not None
-                            else b""
-                        )
+                        body_bytes = self._encode_digest_body(data, json)
                         digest_hdrs["Authorization"] = auth_obj.build_header(method, retry_url, chal, body=body_bytes)
                         if self._mode == "curl_cffi":
                             resp = self._request_cffi(
-                                method, retry_url, retry_params, digest_hdrs, cookies, data, json, norm_files,
+                                method, retry_url, None, digest_hdrs, cookies, data, json, norm_files,
                                 timeout, verify, proxies, attempt_proxy, allow_redirects, None, stream, kwargs,
+                                include_session_params=False,
                             )
                         else:
                             args = self._build_native_args(
-                                method, retry_url, retry_params, digest_hdrs, cookies, data, json, norm_files,
+                                method, retry_url, None, digest_hdrs, cookies, data, json, norm_files,
                                 timeout, verify, proxies, attempt_proxy, allow_redirects, None,
                                 header_order, attempt_imp, local_address, http3, ech, ech_config_list,
+                                include_session_params=False,
                             )
                             call = self._session.request_stream if stream else self._session.request
                             resp = self._wrap_native(call(**args), stream=stream, is_async=False)
-                        resp.proxy = attempt_proxy or _extract_proxy(None, proxies) or _extract_proxy(None, self.proxies)
+                        resp.proxy = (
+                            attempt_proxy
+                            or _extract_proxy(None, proxies, url=retry_url)
+                            or _extract_proxy(None, self.proxies, url=retry_url)
+                        )
 
                 if attempt + 1 < max_attempts and self._should_retry_resp(resp):
                     if self.retry_on_challenge and (resp.challenge is not None or _try_extract_inline_cookie(resp.text)):
@@ -1108,33 +1220,32 @@ class Session:
 
     def _request_cffi(
         self, method, url, params, headers, cookies, data, json, files, timeout,
-        verify, proxies, proxy, allow_redirects, auth_obj, stream, extra
+        verify, proxies, proxy, allow_redirects, auth_obj, stream, extra,
+        include_session_params: bool = True,
     ) -> Response:
         merged_hdrs = CaseInsensitiveDict(self.headers)
         if headers:
             merged_hdrs.update(headers)
+        if auth_obj is not None and not isinstance(auth_obj, DigestAuth):
+            auth_obj.apply(merged_hdrs)  # type: ignore[arg-type]
         req_headers = dict(merged_hdrs.items())
 
         merged_params: Optional[Dict[str, str]] = None
-        if self.params or params:
-            mp: Dict[Any, Any] = dict(self.params)
+        if (include_session_params and self.params) or params:
+            mp: Dict[Any, Any] = dict(self.params) if include_session_params else {}
             if params:
                 mp.update(params)
             filtered = [(str(k), v) for k, v in mp.items() if v is not None]
             has_multi = any(isinstance(v, (list, tuple)) for _, v in filtered)
             if has_multi:
-                qs = urlencode(filtered, doseq=True)
-                if qs:
-                    sep = "&" if "?" in url else "?"
-                    url = f"{url}{sep}{qs}"
+                url = self._append_query_before_fragment(url, urlencode(filtered, doseq=True))
             elif filtered:
                 merged_params = {k: str(v) for k, v in filtered}
         req_cookies = dict(self.cookies)
         if cookies:
             req_cookies.update(cookies)
-        if auth_obj is not None and not isinstance(auth_obj, DigestAuth):
-            auth_obj.apply(req_headers)
-        actual_proxy = _extract_proxy(proxy, proxies) or _extract_proxy(None, self.proxies)
+        actual_proxy = _extract_proxy(proxy, proxies, url=url) or _extract_proxy(None, self.proxies, url=url)
+        actual_timeout = self.timeout if timeout is None else _unpack_timeout(timeout)[0]
         extra = dict(extra)
         if self.cert is not None:
             extra.setdefault("cert", self.cert)
@@ -1148,7 +1259,7 @@ class Session:
             cookies=req_cookies,
             data=data,
             json=json,
-            timeout=timeout if timeout is not None else self.timeout,
+            timeout=actual_timeout,
             proxies={"all": actual_proxy, "http": actual_proxy, "https": actual_proxy} if actual_proxy else None,
             verify=self.verify if verify is None else verify,
             allow_redirects=self.allow_redirects if allow_redirects is None else allow_redirects,
@@ -1395,8 +1506,9 @@ class AsyncSession:
             target_url = s._resolve_url(url_or_resp)
             resp = await self.get(target_url)
 
+        has_ext = s.solver is not None or bool(s.flare_solverr_url)
         inline = _try_extract_inline_cookie(resp.text)
-        if inline:
+        if s._inline_satisfies_challenge(inline, resp, has_ext):
             host = (urlparse(target_url).hostname or "").lower()
             is_https = target_url.lower().startswith("https://")
             for k, v in inline.items():
@@ -1423,11 +1535,12 @@ class AsyncSession:
                 return bool(state.get("cookies") or state.get("headers") or state.get("user_agent"))
 
         if s.flare_solverr_url:
+            eff_proxy = resp.proxy or _extract_proxy(None, s.proxies, url=target_url)
+            fs_payload: Dict[str, Any] = {"cmd": "request.get", "url": target_url, "maxTimeout": 60000}
+            if eff_proxy:
+                fs_payload["proxy"] = {"url": eff_proxy}
             async with AsyncSession(timeout=max(65.0, s.timeout)) as helper:
-                fs_resp = await helper.post(
-                    s.flare_solverr_url,
-                    json={"cmd": "request.get", "url": target_url, "maxTimeout": 60000},
-                )
+                fs_resp = await helper.post(s.flare_solverr_url, json=fs_payload)
             if fs_resp.status_code == 200:
                 payload = fs_resp.json()
                 if payload.get("status", "ok") == "ok":
@@ -1508,20 +1621,7 @@ class AsyncSession:
             await self._run_async_hooks("request", ctx)
             method, full_url, req_headers, params = ctx["method"], ctx["url"], ctx["headers"], ctx["params"]
 
-        if s._mode != "rust" and s.transport is None:
-            resp = await asyncio.to_thread(
-                s._request_cffi, method, full_url, params, req_headers, cookies,
-                data, json, files, timeout, verify, proxies, proxy, allow_redirects,
-                auth_obj, stream, kwargs,
-            )
-            s._last_url = resp.url or full_url
-            s._record_alt_svc(resp)
-            s._record_har_entry(method, full_url, req_headers, resp)
-            if s.event_hooks["response"]:
-                await self._run_async_hooks("response", resp)
-            return resp
-
-        norm_files = _normalize_files(files) if files is not None else None
+        norm_files = _normalize_files(files) if (files is not None and s._mode == "rust") else files
 
         resp: Optional[Response] = None
         if s.transport is not None:
@@ -1529,21 +1629,43 @@ class AsyncSession:
             for attempt in range(max_attempts):
                 merged_cid = CaseInsensitiveDict(s.headers)
                 merged_cid.update(req_headers)
-                merged_hdrs = dict(merged_cid.items())
                 if auth_obj is not None and not isinstance(auth_obj, DigestAuth):
-                    auth_obj.apply(merged_hdrs)
+                    auth_obj.apply(merged_cid)  # type: ignore[arg-type]
                 resp = await s.transport.handle_async_request(
                     {
                         "method": method.upper(),
                         "url": full_url,
-                        "headers": merged_hdrs,
+                        "headers": dict(merged_cid.items()),
                         "params": {**s.params, **(params or {})} or None,
-                        "cookies": {**dict(s.cookies), **(cookies or {})} or None,
+                        "cookies": s._cookies_for_mock_url(full_url, cookies),
                         "data": data,
                         "json": json,
                     }
                 )
+                if isinstance(auth_obj, DigestAuth) and resp.status_code == 401:
+                    chal = auth_obj.parse_challenge(resp.headers.get("www-authenticate", ""))
+                    if chal is not None:
+                        retry_url = s._prepare_digest_retry_target(full_url, resp.url, params)
+                        merged_cid["Authorization"] = auth_obj.build_header(
+                            method, retry_url, chal, body=s._encode_digest_body(data, json)
+                        )
+                        resp = await s.transport.handle_async_request(
+                            {
+                                "method": method.upper(),
+                                "url": retry_url,
+                                "headers": dict(merged_cid.items()),
+                                "params": None,
+                                "cookies": s._cookies_for_mock_url(retry_url, cookies),
+                                "data": data,
+                                "json": json,
+                            }
+                        )
                 if attempt + 1 < max_attempts and s._should_retry_resp(resp):
+                    if s.retry_on_challenge and (resp.challenge is not None or _try_extract_inline_cookie(resp.text)):
+                        try:
+                            await self.solve_challenge(resp)
+                        except Exception:
+                            pass
                     await asyncio.sleep(s._backoff_delay(attempt))
                     continue
                 break
@@ -1572,39 +1694,56 @@ class AsyncSession:
                 )
             )
             try:
-                args = s._build_native_args(
-                    method, full_url, params, req_headers, cookies, data, json, norm_files,
-                    timeout, verify, proxies, attempt_proxy, allow_redirects, auth_obj,
-                    header_order, attempt_imp, local_address, http3, ech, ech_config_list,
+                if s._mode == "curl_cffi":
+                    resp = await asyncio.to_thread(
+                        s._request_cffi, method, full_url, params, req_headers, cookies,
+                        data, json, norm_files, timeout, verify, proxies, attempt_proxy,
+                        allow_redirects, auth_obj, stream, kwargs,
+                    )
+                else:
+                    args = s._build_native_args(
+                        method, full_url, params, req_headers, cookies, data, json, norm_files,
+                        timeout, verify, proxies, attempt_proxy, allow_redirects, auth_obj,
+                        header_order, attempt_imp, local_address, http3, ech, ech_config_list,
+                    )
+                    call = s._session.async_request_stream if stream else s._session.async_request
+                    resp = s._wrap_native(await call(**args), stream=stream, is_async=True)
+                resp.proxy = (
+                    attempt_proxy
+                    or _extract_proxy(None, proxies, url=full_url)
+                    or _extract_proxy(None, s.proxies, url=full_url)
                 )
-                call = s._session.async_request_stream if stream else s._session.async_request
-                resp = s._wrap_native(await call(**args), stream=stream, is_async=True)
-                resp.proxy = attempt_proxy or _extract_proxy(None, proxies) or _extract_proxy(None, s.proxies)
 
                 if isinstance(auth_obj, DigestAuth) and resp.status_code == 401:
                     www = resp.headers.get("www-authenticate", "")
                     chal = auth_obj.parse_challenge(www)
                     if chal is not None:
-                        retry_url = resp.url or full_url
-                        retry_params = None if resp.url and resp.url != full_url else params
+                        retry_url = s._prepare_digest_retry_target(full_url, resp.url, params)
                         if stream:
                             await resp.aclose()
                         digest_hdrs = dict(req_headers)
-                        body_bytes = (
-                            data if isinstance(data, bytes)
-                            else data.encode("utf-8") if isinstance(data, str)
-                            else _json.dumps(json).encode("utf-8") if json is not None
-                            else b""
-                        )
+                        body_bytes = s._encode_digest_body(data, json)
                         digest_hdrs["Authorization"] = auth_obj.build_header(method, retry_url, chal, body=body_bytes)
-                        args = s._build_native_args(
-                            method, retry_url, retry_params, digest_hdrs, cookies, data, json, norm_files,
-                            timeout, verify, proxies, attempt_proxy, allow_redirects, None,
-                            header_order, attempt_imp, local_address, http3, ech, ech_config_list,
+                        if s._mode == "curl_cffi":
+                            resp = await asyncio.to_thread(
+                                s._request_cffi, method, retry_url, None, digest_hdrs, cookies,
+                                data, json, norm_files, timeout, verify, proxies, attempt_proxy,
+                                allow_redirects, None, stream, kwargs, False,
+                            )
+                        else:
+                            args = s._build_native_args(
+                                method, retry_url, None, digest_hdrs, cookies, data, json, norm_files,
+                                timeout, verify, proxies, attempt_proxy, allow_redirects, None,
+                                header_order, attempt_imp, local_address, http3, ech, ech_config_list,
+                                include_session_params=False,
+                            )
+                            call = s._session.async_request_stream if stream else s._session.async_request
+                            resp = s._wrap_native(await call(**args), stream=stream, is_async=True)
+                        resp.proxy = (
+                            attempt_proxy
+                            or _extract_proxy(None, proxies, url=retry_url)
+                            or _extract_proxy(None, s.proxies, url=retry_url)
                         )
-                        call = s._session.async_request_stream if stream else s._session.async_request
-                        resp = s._wrap_native(await call(**args), stream=stream, is_async=True)
-                        resp.proxy = attempt_proxy or _extract_proxy(None, proxies) or _extract_proxy(None, s.proxies)
 
                 if attempt + 1 < max_attempts and s._should_retry_resp(resp):
                     if s.retry_on_challenge and (resp.challenge is not None or _try_extract_inline_cookie(resp.text)):
@@ -1632,6 +1771,14 @@ class AsyncSession:
                     await asyncio.sleep(s._backoff_delay(attempt))
                     continue
                 raise mapped from exc
+            except Exception as exc:
+                if type(exc).__module__.startswith("curl_cffi"):
+                    mapped = _translate_error(exc)
+                    if attempt + 1 < max_attempts and isinstance(mapped, (Timeout, ConnectionError)):
+                        await asyncio.sleep(s._backoff_delay(attempt))
+                        continue
+                    raise mapped from exc
+                raise
 
         assert resp is not None
         s._last_url = resp.url or full_url

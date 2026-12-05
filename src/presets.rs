@@ -55,7 +55,11 @@ pub(crate) fn chromium_sec_ch_ua(major: u32, brand: &str) -> String {
         [2, 1, 0],
     ];
     let seed = major as usize;
-    let grease_brand = format!("Not{}A{}Brand", GREASE_CHARS[seed % 11], GREASE_CHARS[(seed + 1) % 11]);
+    let grease_brand = format!(
+        "Not{}A{}Brand",
+        GREASE_CHARS[seed % 11],
+        GREASE_CHARS[((seed % 11) + 1) % 11]
+    );
     let grease_ver = GREASE_VERSIONS[seed % 3];
     let major_s = major.to_string();
     let brands = [

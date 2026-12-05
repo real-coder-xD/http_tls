@@ -718,11 +718,13 @@ struct EmulationState {
     impersonate: String,
 }
 
+type EchDohClientKey = (Option<String>, Option<IpAddr>);
+
 #[cfg_attr(feature = "python", pyclass(name = "Session"))]
 pub struct NativeSession {
     jar: Arc<Jar>,
     clients: Mutex<HashMap<ClientKey, Client>>,
-    ech_doh_client: Mutex<Option<Client>>,
+    ech_doh_clients: Mutex<HashMap<EchDohClientKey, Client>>,
     h3_pool: H3Pool,
     ech_cache: EchCache,
     ticket_cache: TicketCache,
@@ -843,7 +845,7 @@ impl NativeSession {
         Ok(NativeSession {
             jar: Arc::new(Jar::default()),
             clients: Mutex::new(HashMap::new()),
-            ech_doh_client: Mutex::new(None),
+            ech_doh_clients: Mutex::new(HashMap::new()),
             h3_pool: Arc::new(tokio::sync::Mutex::new(Default::default())),
             ech_cache: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             ticket_cache: Arc::new(Mutex::new(HashMap::new())),
@@ -1118,18 +1120,17 @@ impl NativeSession {
                 .map(|c| format!("{}={}", c.name(), c.value()))
                 .collect::<Vec<_>>()
                 .join("; ");
-            if let Some(def_c) = self
-                .default_headers
-                .get(wreq::header::COOKIE)
-                .and_then(|v| v.to_str().ok())
-            {
-                merged_cookie = h3_transport::merge_cookie_header_values(&merged_cookie, def_c);
-            }
             if let Some(caller_c) = req_hdrs
                 .get(wreq::header::COOKIE)
                 .and_then(|v| v.to_str().ok())
             {
                 merged_cookie = h3_transport::merge_cookie_header_values(&merged_cookie, caller_c);
+            } else if let Some(def_c) = self
+                .default_headers
+                .get(wreq::header::COOKIE)
+                .and_then(|v| v.to_str().ok())
+            {
+                merged_cookie = h3_transport::merge_cookie_header_values(&merged_cookie, def_c);
             }
             let per_req: String = req
                 .cookies
@@ -1181,13 +1182,24 @@ impl NativeSession {
         &self,
         req: &RequestInput,
     ) -> CoreResult<(Option<H3RequestSpec>, Option<tcp_ech::TcpEchSpec>)> {
-        let eff_ech = req.ech.unwrap_or(self.ech) || req.ech_config_list.is_some();
+        if self.http3_only && req.http3 == Some(false) {
+            return Err(CoreError::value(
+                "Cannot disable http3 on a session configured with http3_only=True",
+            ));
+        }
+        let explicit_ech = req.ech_config_list.is_some();
+        let eff_ech = req.ech.unwrap_or(self.ech) || explicit_ech;
         let want_h3 = req.http3.unwrap_or(
             self.http3 || self.http3_only || (eff_ech && !self.http1_only && !self.http2_only),
         );
         let allow_h3 = want_h3 && !self.http1_only && !self.http2_only;
         let allow_tcp_ech = eff_ech && !self.http1_only && !self.http3_only;
         if !allow_h3 && !allow_tcp_ech {
+            if explicit_ech {
+                return Err(CoreError::runtime(
+                    "[connect] Explicit ech_config_list requires HTTP/2 or HTTP/3; refusing cleartext SNI downgrade",
+                ));
+            }
             return Ok((None, None));
         }
 
@@ -1198,6 +1210,11 @@ impl NativeSession {
                 if self.http3_only {
                     return Err(CoreError::runtime(
                         "[connect] http3_only=True requires direct UDP or a socks5:// / socks5h:// UDP ASSOCIATE proxy",
+                    ));
+                }
+                if explicit_ech {
+                    return Err(CoreError::runtime(
+                        "[connect] Explicit ech_config_list requires direct connection or socks5:// / socks5h:// proxy; refusing cleartext SNI downgrade",
                     ));
                 }
                 return Ok((None, None));
@@ -1211,6 +1228,11 @@ impl NativeSession {
             if self.http3_only {
                 return Err(CoreError::runtime(
                     "[connect] HTTP/3 (QUIC) requires an https:// URL",
+                ));
+            }
+            if explicit_ech {
+                return Err(CoreError::runtime(
+                    "[connect] Explicit ech_config_list requires an https:// URL",
                 ));
             }
             return Ok((None, None));
@@ -1403,12 +1425,17 @@ impl NativeSession {
         Ok((h3_spec, tcp_ech_spec))
     }
 
-    fn ech_doh_client(&self) -> CoreResult<Client> {
+    fn ech_doh_client(
+        &self,
+        eff_proxy: Option<&str>,
+        eff_local_addr: Option<IpAddr>,
+    ) -> CoreResult<Client> {
+        let key: EchDohClientKey = (eff_proxy.map(ToString::to_string), eff_local_addr);
         let mut guard = self
-            .ech_doh_client
+            .ech_doh_clients
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        if let Some(ref c) = *guard {
+        if let Some(c) = guard.get(&key) {
             return Ok(c.clone());
         }
         let mut b = Client::builder()
@@ -1418,14 +1445,24 @@ impl NativeSession {
         if let Some(ct) = self.connect_timeout {
             b = b.connect_timeout(ct);
         }
-        if let Some(ip) = self.local_address {
+        if let Some(ip) = eff_local_addr {
             b = b.local_address(ip);
+        }
+        #[cfg(any(
+            target_os = "android",
+            target_os = "freebsd",
+            target_os = "ios",
+            target_os = "linux",
+            target_os = "macos"
+        ))]
+        if let Some(ref iface) = self.interface {
+            b = b.interface(iface.clone());
         }
         if self.system_dns {
             b = b.no_hickory_dns();
         }
-        if let Some(ref p) = self.default_proxy {
-            let px = Proxy::all(p.as_str()).map_err(|e| {
+        if let Some(p) = eff_proxy {
+            let px = Proxy::all(p).map_err(|e| {
                 CoreError::value(format!("Invalid proxy '{p}': {}", error_chain(&e)))
             })?;
             b = b.proxy(px);
@@ -1433,7 +1470,10 @@ impl NativeSession {
         let client = b
             .build()
             .map_err(|e| CoreError::runtime(format!("[builder] {}", error_chain(&e))))?;
-        *guard = Some(client.clone());
+        if guard.len() >= 16 {
+            guard.clear();
+        }
+        guard.insert(key, client.clone());
         Ok(client)
     }
 
@@ -1444,18 +1484,31 @@ impl NativeSession {
     ) -> CoreResult<Option<Client>> {
         let need_doh_ech = h3_spec
             .as_ref()
-            .map(|s| s.ech && s.ech_config_list.is_none())
+            .map(|s| s.ech && (s.ech_config_list.is_none() || s.allow_redirects))
             .unwrap_or(false)
             || tcp_ech_spec
                 .as_ref()
-                .map(|s| s.ech_config_list.is_none())
+                .map(|s| s.ech_config_list.is_none() || s.allow_redirects)
                 .unwrap_or(false);
         if need_doh_ech {
-            if let Some(ref doh) = self.doh_resolver {
-                Ok(Some(doh.client().clone()))
-            } else {
-                Ok(Some(self.ech_doh_client()?))
+            let eff_proxy = h3_spec
+                .as_ref()
+                .and_then(|s| s.proxy.as_deref())
+                .or_else(|| tcp_ech_spec.as_ref().and_then(|s| s.proxy.as_deref()))
+                .or(self.default_proxy.as_deref());
+            let eff_local = h3_spec
+                .as_ref()
+                .and_then(|s| s.local_address)
+                .or_else(|| tcp_ech_spec.as_ref().and_then(|s| s.local_address))
+                .or(self.local_address);
+            let same_as_session = eff_proxy == self.default_proxy.as_deref()
+                && eff_local == self.local_address;
+            if same_as_session {
+                if let Some(ref doh) = self.doh_resolver {
+                    return Ok(Some(doh.client().clone()));
+                }
             }
+            Ok(Some(self.ech_doh_client(eff_proxy, eff_local)?))
         } else {
             Ok(None)
         }
@@ -1569,25 +1622,11 @@ impl NativeSession {
         let mut builders = Vec::with_capacity(specs.len());
         for spec in specs {
             let (h3_spec, tcp_ech_spec) = self.prepare_h3_core(spec)?;
+            let doh_client = self.doh_client_for(&h3_spec, &tcp_ech_spec)?;
             let rb = self.prepare_core(spec)?;
-            builders.push((rb, h3_spec, tcp_ech_spec));
+            builders.push((rb, h3_spec, tcp_ech_spec, doh_client));
         }
 
-        let need_doh = builders.iter().any(|(_, s, ts)| {
-            s.as_ref()
-                .map(|sp| sp.ech && sp.ech_config_list.is_none())
-                .unwrap_or(false)
-                || ts.as_ref().map(|sp| sp.ech_config_list.is_none()).unwrap_or(false)
-        });
-        let doh_client = if need_doh {
-            if let Some(ref doh) = self.doh_resolver {
-                Some(doh.client().clone())
-            } else {
-                Some(self.ech_doh_client()?)
-            }
-        } else {
-            None
-        };
         let jar = Arc::clone(&self.jar);
         let h3_pool = Arc::clone(&self.h3_pool);
         let ech_cache = Arc::clone(&self.ech_cache);
@@ -1596,19 +1635,21 @@ impl NativeSession {
         let limit = concurrency.clamp(1, specs.len().max(1)).min(4096);
 
         let results = runtime().block_on(async move {
-            futures_util::stream::iter(builders.into_iter().map(|(rb, h3_spec, tcp_ech_spec)| {
-                finish_dual_response(
-                    rb,
-                    h3_spec,
-                    tcp_ech_spec,
-                    Arc::clone(&jar),
-                    Arc::clone(&h3_pool),
-                    Arc::clone(&ech_cache),
-                    Arc::clone(&ticket_cache),
-                    doh_resolver.clone(),
-                    doh_client.clone(),
-                )
-            }))
+            futures_util::stream::iter(builders.into_iter().map(
+                |(rb, h3_spec, tcp_ech_spec, doh_client)| {
+                    finish_dual_response(
+                        rb,
+                        h3_spec,
+                        tcp_ech_spec,
+                        Arc::clone(&jar),
+                        Arc::clone(&h3_pool),
+                        Arc::clone(&ech_cache),
+                        Arc::clone(&ticket_cache),
+                        doh_resolver.clone(),
+                        doh_client,
+                    )
+                },
+            ))
             .buffered(limit)
             .collect::<Vec<_>>()
             .await
@@ -1658,6 +1699,23 @@ impl NativeSession {
         if dom.is_empty() {
             return;
         }
+        // Strip optional `:port` from hostnames or IPv4/bracketed IPv6 literals
+        let clean_host = if let Some(rest) = dom.strip_prefix('[') {
+            rest.split(']').next().unwrap_or(rest)
+        } else if dom.parse::<IpAddr>().is_ok() {
+            dom
+        } else if let Some((h, p)) = dom.rsplit_once(':') {
+            if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) {
+                h
+            } else {
+                dom
+            }
+        } else {
+            dom
+        };
+        if clean_host.is_empty() {
+            return;
+        }
         let cpath_owned = match path {
             Some(p) if !p.trim().is_empty() => {
                 let pt = p.trim();
@@ -1670,12 +1728,12 @@ impl NativeSession {
             _ => "/".to_string(),
         };
         let cpath = cpath_owned.as_str();
-        let raw_ip = dom.trim_start_matches('[').trim_end_matches(']');
-        let is_ip = raw_ip.parse::<IpAddr>().is_ok();
+        let parsed_ip = clean_host.parse::<IpAddr>().ok();
+        let is_ip = parsed_ip.is_some();
         let mut raw = if is_ip {
             format!("{name}={value}; Path={cpath}")
         } else {
-            format!("{name}={value}; Domain={dom}; Path={cpath}")
+            format!("{name}={value}; Domain={clean_host}; Path={cpath}")
         };
         if secure {
             raw.push_str("; Secure");
@@ -1683,13 +1741,13 @@ impl NativeSession {
         if http_only {
             raw.push_str("; HttpOnly");
         }
-        let scheme = if secure { "https" } else { "http" };
-        let host_part = if raw_ip.contains(':') {
-            format!("[{raw_ip}]")
+        let host_part = if matches!(parsed_ip, Some(IpAddr::V6(_))) {
+            format!("[{clean_host}]")
         } else {
-            raw_ip.to_string()
+            clean_host.to_string()
         };
-        let url = format!("{scheme}://{host_part}{cpath}");
+        // Use synthetic `https://` origin so overwriting a prior `Secure` cookie with `secure=false` is never rejected by Jar.
+        let url = format!("https://{host_part}{cpath}");
         self.jar.add(raw, &url);
     }
 
@@ -1778,10 +1836,10 @@ impl NativeSession {
     pub(crate) fn close_core(&self) {
         let mut cache = self.clients.lock().unwrap_or_else(|p| p.into_inner());
         cache.clear();
-        *self
-            .ech_doh_client
+        self.ech_doh_clients
             .lock()
-            .unwrap_or_else(|p| p.into_inner()) = None;
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
         clear_h3_pool_sync(&self.h3_pool);
         self.ticket_cache
             .lock()

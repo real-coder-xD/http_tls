@@ -172,7 +172,7 @@ pub(crate) fn parse_tls_options_json(v: &Value) -> CoreResult<TlsOptions> {
     if let Some(s) = obj.get("sigalgs_list").and_then(Value::as_str) {
         b = b.sigalgs_list(s.to_string());
     }
-    if let Some(alpn) = obj.get("alpn") {
+    if let Some(alpn) = obj.get("alpn").filter(|v| !v.is_null()) {
         let mut protos = Vec::new();
         for p in json_str_list(alpn, "alpn")? {
             match p.trim().to_ascii_lowercase().as_str() {
@@ -217,7 +217,7 @@ pub(crate) fn parse_tls_options_json(v: &Value) -> CoreResult<TlsOptions> {
     if let Some(x) = obj.get("preserve_tls13_cipher_list").and_then(Value::as_bool) {
         b = b.preserve_tls13_cipher_list(x);
     }
-    if let Some(alps) = obj.get("alps_protocols") {
+    if let Some(alps) = obj.get("alps_protocols").filter(|v| !v.is_null()) {
         let mut protos = Vec::new();
         for p in json_str_list(alps, "alps_protocols")? {
             match p.trim().to_ascii_lowercase().as_str() {
@@ -252,7 +252,7 @@ pub(crate) fn parse_tls_options_json(v: &Value) -> CoreResult<TlsOptions> {
     if let Some(x) = obj.get("random_aes_hw_override").and_then(Value::as_bool) {
         b = b.random_aes_hw_override(x);
     }
-    if let Some(cc) = obj.get("certificate_compressors") {
+    if let Some(cc) = obj.get("certificate_compressors").filter(|v| !v.is_null()) {
         let mut comps: Vec<&'static dyn CertificateCompressor> = Vec::new();
         for c in json_str_list(cc, "certificate_compressors")? {
             match c.trim().to_ascii_lowercase().as_str() {
@@ -312,7 +312,12 @@ pub(crate) fn parse_http2_options_json(v: &Value) -> CoreResult<(Http2Options, R
         raw.initial_connection_window_size = Some(v32);
     }
     if let Some(n) = obj.get("max_frame_size").and_then(Value::as_u64) {
-        let v32 = u32::try_from(n).map_err(|_| CoreError::value("max_frame_size out of u32 range"))?;
+        let v32 = u32::try_from(n)
+            .ok()
+            .filter(|&x| (16_384..=16_777_215).contains(&x))
+            .ok_or_else(|| {
+                CoreError::value("max_frame_size must be between 16384 and 16777215 (RFC 9113)")
+            })?;
         b = b.max_frame_size(v32);
         raw.max_frame_size = Some(v32);
     }
@@ -330,7 +335,12 @@ pub(crate) fn parse_http2_options_json(v: &Value) -> CoreResult<(Http2Options, R
         raw.no_rfc7540_priorities = Some(x);
     }
     if let Some(n) = obj.get("initial_stream_id").and_then(Value::as_u64) {
-        let v32 = u32::try_from(n).map_err(|_| CoreError::value("initial_stream_id out of u32 range"))?;
+        let v32 = u32::try_from(n)
+            .ok()
+            .filter(|&x| x <= 0x7fff_ffff && (x & 1) == 1)
+            .ok_or_else(|| {
+                CoreError::value("initial_stream_id must be an odd 31-bit integer (1..=2147483647)")
+            })?;
         b = b.initial_stream_id(v32);
         raw.initial_stream_id = Some(v32);
     }
@@ -373,7 +383,7 @@ pub(crate) fn parse_http2_options_json(v: &Value) -> CoreResult<(Http2Options, R
         b = b.settings_order(SettingsOrder::builder().extend(ids).build());
         raw.settings_order = Some(raw_ids);
     }
-    if let Some(pseudo) = obj.get("headers_pseudo_order") {
+    if let Some(pseudo) = obj.get("headers_pseudo_order").filter(|v| !v.is_null()) {
         let mut ids = Vec::new();
         let mut raw_ids = Vec::new();
         for name in json_str_list(pseudo, "headers_pseudo_order")? {
@@ -396,7 +406,8 @@ pub(crate) fn parse_http2_options_json(v: &Value) -> CoreResult<(Http2Options, R
             Some(v) => v
                 .as_u64()
                 .and_then(|x| u32::try_from(x).ok())
-                .ok_or_else(|| CoreError::value("headers_stream_dependency.stream_id out of u32 range"))?,
+                .filter(|&x| x <= 0x7fff_ffff)
+                .ok_or_else(|| CoreError::value("headers_stream_dependency.stream_id must be a 31-bit integer (0..=2147483647)"))?,
             None => 0,
         };
         let weight = match dep.get("weight").filter(|v| !v.is_null()) {
@@ -429,12 +440,14 @@ pub(crate) fn parse_http2_options_json(v: &Value) -> CoreResult<(Http2Options, R
                 .get("stream_id")
                 .and_then(Value::as_u64)
                 .and_then(|x| u32::try_from(x).ok())
-                .ok_or_else(|| CoreError::value("priority entry requires valid u32 'stream_id'"))?;
+                .filter(|&x| x <= 0x7fff_ffff)
+                .ok_or_else(|| CoreError::value("priority entry requires valid 31-bit 'stream_id' (0..=2147483647)"))?;
             let dep_id = match pd.get("dependency_id").filter(|v| !v.is_null()) {
                 Some(v) => v
                     .as_u64()
                     .and_then(|x| u32::try_from(x).ok())
-                    .ok_or_else(|| CoreError::value("priority.dependency_id out of u32 range"))?,
+                    .filter(|&x| x <= 0x7fff_ffff)
+                    .ok_or_else(|| CoreError::value("priority.dependency_id must be a 31-bit integer (0..=2147483647)"))?,
                 None => 0,
             };
             let weight = match pd.get("weight").filter(|v| !v.is_null()) {
@@ -468,7 +481,7 @@ pub(crate) fn parse_quic_options_json(v: &Value) -> CoreResult<QuicOptions> {
         .as_object()
         .ok_or_else(|| CoreError::value("quic_options must be a JSON object"))?;
     let mut q = QuicOptions::default();
-    if let Some(n) = obj.get("receive_window") {
+    if let Some(n) = obj.get("receive_window").filter(|v| !v.is_null()) {
         let val = n
             .as_u64()
             .and_then(|x| u32::try_from(x).ok())
@@ -476,7 +489,7 @@ pub(crate) fn parse_quic_options_json(v: &Value) -> CoreResult<QuicOptions> {
             .ok_or_else(|| CoreError::value("quic_options.receive_window must be an integer >= 1024 and <= u32::MAX"))?;
         q.receive_window = Some(val);
     }
-    if let Some(n) = obj.get("stream_receive_window") {
+    if let Some(n) = obj.get("stream_receive_window").filter(|v| !v.is_null()) {
         let val = n
             .as_u64()
             .and_then(|x| u32::try_from(x).ok())
@@ -484,14 +497,14 @@ pub(crate) fn parse_quic_options_json(v: &Value) -> CoreResult<QuicOptions> {
             .ok_or_else(|| CoreError::value("quic_options.stream_receive_window must be an integer >= 1024 and <= u32::MAX"))?;
         q.stream_receive_window = Some(val);
     }
-    if let Some(n) = obj.get("send_window") {
+    if let Some(n) = obj.get("send_window").filter(|v| !v.is_null()) {
         let val = n
             .as_u64()
             .filter(|&x| x >= 1024)
             .ok_or_else(|| CoreError::value("quic_options.send_window must be an integer >= 1024"))?;
         q.send_window = Some(val);
     }
-    if let Some(n) = obj.get("max_concurrent_bidi_streams") {
+    if let Some(n) = obj.get("max_concurrent_bidi_streams").filter(|v| !v.is_null()) {
         let val = n
             .as_u64()
             .and_then(|x| u32::try_from(x).ok())
@@ -499,7 +512,7 @@ pub(crate) fn parse_quic_options_json(v: &Value) -> CoreResult<QuicOptions> {
             .ok_or_else(|| CoreError::value("quic_options.max_concurrent_bidi_streams must be >= 1 and <= u32::MAX"))?;
         q.max_concurrent_bidi_streams = Some(val);
     }
-    if let Some(n) = obj.get("max_concurrent_uni_streams") {
+    if let Some(n) = obj.get("max_concurrent_uni_streams").filter(|v| !v.is_null()) {
         let val = n
             .as_u64()
             .and_then(|x| u32::try_from(x).ok())
@@ -507,38 +520,38 @@ pub(crate) fn parse_quic_options_json(v: &Value) -> CoreResult<QuicOptions> {
             .ok_or_else(|| CoreError::value("quic_options.max_concurrent_uni_streams must be >= 1 and <= u32::MAX"))?;
         q.max_concurrent_uni_streams = Some(val);
     }
-    if let Some(n) = obj.get("max_idle_timeout") {
+    if let Some(n) = obj.get("max_idle_timeout").filter(|v| !v.is_null()) {
         let secs = n
             .as_f64()
             .ok_or_else(|| CoreError::value("quic_options.max_idle_timeout must be a number (seconds)"))?;
         q.max_idle_timeout = Some(safe_duration(secs, 0.5, 3600.0));
     }
-    if let Some(n) = obj.get("keep_alive_interval") {
+    if let Some(n) = obj.get("keep_alive_interval").filter(|v| !v.is_null()) {
         let secs = n
             .as_f64()
             .ok_or_else(|| CoreError::value("quic_options.keep_alive_interval must be a number (seconds)"))?;
         q.keep_alive_interval = Some(safe_duration(secs, 0.5, 3600.0));
     }
-    if let Some(x) = obj.get("send_grease") {
+    if let Some(x) = obj.get("send_grease").filter(|v| !v.is_null()) {
         q.send_grease = Some(
             x.as_bool()
                 .ok_or_else(|| CoreError::value("quic_options.send_grease must be a boolean"))?,
         );
     }
-    if let Some(n) = obj.get("max_field_section_size") {
+    if let Some(n) = obj.get("max_field_section_size").filter(|v| !v.is_null()) {
         let val = n
             .as_u64()
             .filter(|&x| x >= 1024)
             .ok_or_else(|| CoreError::value("quic_options.max_field_section_size must be an integer >= 1024"))?;
         q.max_field_section_size = Some(val);
     }
-    if let Some(x) = obj.get("enable_datagram") {
+    if let Some(x) = obj.get("enable_datagram").filter(|v| !v.is_null()) {
         q.enable_datagram = Some(
             x.as_bool()
                 .ok_or_else(|| CoreError::value("quic_options.enable_datagram must be a boolean"))?,
         );
     }
-    if let Some(x) = obj.get("enable_extended_connect") {
+    if let Some(x) = obj.get("enable_extended_connect").filter(|v| !v.is_null()) {
         q.enable_extended_connect = Some(
             x.as_bool()
                 .ok_or_else(|| CoreError::value("quic_options.enable_extended_connect must be a boolean"))?,
@@ -776,18 +789,23 @@ fn parse_tls_version(s: &str) -> PyResult<TlsVersion> {
 }
 
 #[cfg(feature = "python")]
+fn py_get_non_none<'py>(d: &Bound<'py, PyDict>, key: &str) -> PyResult<Option<Bound<'py, PyAny>>> {
+    Ok(d.get_item(key)?.filter(|v| !v.is_none()))
+}
+
+#[cfg(feature = "python")]
 pub(crate) fn parse_tls_options(d: &Bound<'_, PyDict>) -> PyResult<TlsOptions> {
     let mut b = TlsOptions::builder();
-    if let Some(v) = d.get_item("cipher_list")? {
+    if let Some(v) = py_get_non_none(d, "cipher_list")? {
         b = b.cipher_list(v.extract::<String>()?);
     }
-    if let Some(v) = d.get_item("curves_list")? {
+    if let Some(v) = py_get_non_none(d, "curves_list")? {
         b = b.curves_list(v.extract::<String>()?);
     }
-    if let Some(v) = d.get_item("sigalgs_list")? {
+    if let Some(v) = py_get_non_none(d, "sigalgs_list")? {
         b = b.sigalgs_list(v.extract::<String>()?);
     }
-    if let Some(v) = d.get_item("alpn")? {
+    if let Some(v) = py_get_non_none(d, "alpn")? {
         let items: Vec<String> = v.extract()?;
         let mut protos = Vec::new();
         for p in items {
@@ -800,40 +818,40 @@ pub(crate) fn parse_tls_options(d: &Bound<'_, PyDict>) -> PyResult<TlsOptions> {
         }
         b = b.alpn_protocols(protos);
     }
-    if let Some(v) = d.get_item("min_tls_version")? {
+    if let Some(v) = py_get_non_none(d, "min_tls_version")? {
         b = b.min_tls_version(parse_tls_version(&v.extract::<String>()?)?);
     }
-    if let Some(v) = d.get_item("max_tls_version")? {
+    if let Some(v) = py_get_non_none(d, "max_tls_version")? {
         b = b.max_tls_version(parse_tls_version(&v.extract::<String>()?)?);
     }
-    if let Some(v) = d.get_item("grease_enabled")? {
+    if let Some(v) = py_get_non_none(d, "grease_enabled")? {
         b = b.grease_enabled(v.extract::<bool>()?);
     }
-    if let Some(v) = d.get_item("permute_extensions")? {
+    if let Some(v) = py_get_non_none(d, "permute_extensions")? {
         b = b.permute_extensions(v.extract::<bool>()?);
     }
-    if let Some(v) = d.get_item("enable_ech_grease")? {
+    if let Some(v) = py_get_non_none(d, "enable_ech_grease")? {
         b = b.enable_ech_grease(v.extract::<bool>()?);
     }
-    if let Some(v) = d.get_item("enable_ocsp_stapling")? {
+    if let Some(v) = py_get_non_none(d, "enable_ocsp_stapling")? {
         b = b.enable_ocsp_stapling(v.extract::<bool>()?);
     }
-    if let Some(v) = d.get_item("enable_signed_cert_timestamps")? {
+    if let Some(v) = py_get_non_none(d, "enable_signed_cert_timestamps")? {
         b = b.enable_signed_cert_timestamps(v.extract::<bool>()?);
     }
-    if let Some(v) = d.get_item("alps_use_new_codepoint")? {
+    if let Some(v) = py_get_non_none(d, "alps_use_new_codepoint")? {
         b = b.alps_use_new_codepoint(v.extract::<bool>()?);
     }
-    if let Some(v) = d.get_item("session_ticket")? {
+    if let Some(v) = py_get_non_none(d, "session_ticket")? {
         b = b.session_ticket(v.extract::<bool>()?);
     }
-    if let Some(v) = d.get_item("pre_shared_key")? {
+    if let Some(v) = py_get_non_none(d, "pre_shared_key")? {
         b = b.pre_shared_key(v.extract::<bool>()?);
     }
-    if let Some(v) = d.get_item("preserve_tls13_cipher_list")? {
+    if let Some(v) = py_get_non_none(d, "preserve_tls13_cipher_list")? {
         b = b.preserve_tls13_cipher_list(v.extract::<bool>()?);
     }
-    if let Some(v) = d.get_item("alps_protocols")? {
+    if let Some(v) = py_get_non_none(d, "alps_protocols")? {
         let items: Vec<String> = v.extract()?;
         let mut protos = Vec::with_capacity(items.len());
         for p in items {
@@ -846,28 +864,28 @@ pub(crate) fn parse_tls_options(d: &Bound<'_, PyDict>) -> PyResult<TlsOptions> {
         }
         b = b.alps_protocols(protos);
     }
-    if let Some(v) = d.get_item("record_size_limit")? {
+    if let Some(v) = py_get_non_none(d, "record_size_limit")? {
         b = b.record_size_limit(v.extract::<u16>()?);
     }
-    if let Some(v) = d.get_item("delegated_credentials")? {
+    if let Some(v) = py_get_non_none(d, "delegated_credentials")? {
         b = b.delegated_credentials(v.extract::<String>()?);
     }
-    if let Some(v) = d.get_item("psk_skip_session_ticket")? {
+    if let Some(v) = py_get_non_none(d, "psk_skip_session_ticket")? {
         b = b.psk_skip_session_ticket(v.extract::<bool>()?);
     }
-    if let Some(v) = d.get_item("psk_dhe_ke")? {
+    if let Some(v) = py_get_non_none(d, "psk_dhe_ke")? {
         b = b.psk_dhe_ke(v.extract::<bool>()?);
     }
-    if let Some(v) = d.get_item("renegotiation")? {
+    if let Some(v) = py_get_non_none(d, "renegotiation")? {
         b = b.renegotiation(v.extract::<bool>()?);
     }
-    if let Some(v) = d.get_item("aes_hw_override")? {
+    if let Some(v) = py_get_non_none(d, "aes_hw_override")? {
         b = b.aes_hw_override(v.extract::<bool>()?);
     }
-    if let Some(v) = d.get_item("random_aes_hw_override")? {
+    if let Some(v) = py_get_non_none(d, "random_aes_hw_override")? {
         b = b.random_aes_hw_override(v.extract::<bool>()?);
     }
-    if let Some(v) = d.get_item("certificate_compressors")? {
+    if let Some(v) = py_get_non_none(d, "certificate_compressors")? {
         let items: Vec<String> = v.extract()?;
         let mut comps: Vec<&'static dyn CertificateCompressor> = Vec::with_capacity(items.len());
         for c in items {
@@ -880,7 +898,7 @@ pub(crate) fn parse_tls_options(d: &Bound<'_, PyDict>) -> PyResult<TlsOptions> {
         }
         b = b.certificate_compressors(comps);
     }
-    if let Some(v) = d.get_item("extension_permutation")? {
+    if let Some(v) = py_get_non_none(d, "extension_permutation")? {
         let ids: Vec<u16> = v.extract()?;
         let exts: Vec<ExtensionType> = ids.into_iter().map(ExtensionType::from).collect();
         b = b.extension_permutation(exts);
@@ -904,29 +922,29 @@ fn parse_pseudo_id(name: &str) -> PyResult<PseudoId> {
 
 #[cfg(feature = "python")]
 fn parse_stream_dependency(v: &Bound<'_, PyAny>) -> PyResult<(StreamDependency, (u32, u8, bool))> {
-    if let Ok(d) = v.downcast::<PyDict>() {
-        let dep_id: u32 = d
-            .get_item("stream_id")?
-            .or(d.get_item("dependency_id")?)
+    let (dep_id, weight, exclusive) = if let Ok(d) = v.downcast::<PyDict>() {
+        let dep_id: u32 = py_get_non_none(d, "stream_id")?
+            .or(py_get_non_none(d, "dependency_id")?)
             .map(|x| x.extract())
             .transpose()?
             .unwrap_or(0);
-        let weight: u8 = d
-            .get_item("weight")?
+        let weight: u8 = py_get_non_none(d, "weight")?
             .map(|x| x.extract())
             .transpose()?
             .unwrap_or(219);
-        let exclusive: bool = d
-            .get_item("exclusive")?
+        let exclusive: bool = py_get_non_none(d, "exclusive")?
             .map(|x| x.extract())
             .transpose()?
             .unwrap_or(true);
-        return Ok((
-            StreamDependency::new(StreamId::from(dep_id), weight, exclusive),
-            (dep_id, weight, exclusive),
+        (dep_id, weight, exclusive)
+    } else {
+        v.extract::<(u32, u8, bool)>()?
+    };
+    if dep_id > 0x7fff_ffff {
+        return Err(PyValueError::new_err(
+            "http2_options.headers_stream_dependency stream_id must be a 31-bit integer (0..=2147483647)",
         ));
     }
-    let (dep_id, weight, exclusive): (u32, u8, bool) = v.extract()?;
     Ok((
         StreamDependency::new(StreamId::from(dep_id), weight, exclusive),
         (dep_id, weight, exclusive),
@@ -939,72 +957,82 @@ pub(crate) fn parse_http2_options(
 ) -> PyResult<(Http2Options, RawHttp2Config)> {
     let mut b = Http2Options::builder();
     let mut raw = RawHttp2Config::default();
-    if let Some(v) = d.get_item("header_table_size")? {
+    if let Some(v) = py_get_non_none(d, "header_table_size")? {
         let val = v.extract::<u32>()?;
         b = b.header_table_size(val);
         raw.header_table_size = Some(val);
     }
-    if let Some(v) = d.get_item("enable_push")? {
+    if let Some(v) = py_get_non_none(d, "enable_push")? {
         let val = v.extract::<bool>()?;
         b = b.enable_push(val);
         raw.enable_push = Some(val);
     }
-    if let Some(v) = d.get_item("max_concurrent_streams")? {
+    if let Some(v) = py_get_non_none(d, "max_concurrent_streams")? {
         let val = v.extract::<u32>()?;
         b = b.max_concurrent_streams(val);
         raw.max_concurrent_streams = Some(val);
     }
-    if let Some(v) = d.get_item("initial_window_size")? {
+    if let Some(v) = py_get_non_none(d, "initial_window_size")? {
         let val = v.extract::<u32>()?;
         b = b.initial_window_size(val);
         raw.initial_window_size = Some(val);
     }
-    if let Some(v) = d.get_item("initial_connection_window_size")? {
+    if let Some(v) = py_get_non_none(d, "initial_connection_window_size")? {
         let val = v.extract::<u32>()?;
         b = b.initial_connection_window_size(val);
         raw.initial_connection_window_size = Some(val);
     }
-    if let Some(v) = d.get_item("max_frame_size")? {
+    if let Some(v) = py_get_non_none(d, "max_frame_size")? {
         let val = v.extract::<u32>()?;
+        if !(16_384..=16_777_215).contains(&val) {
+            return Err(PyValueError::new_err(
+                "http2_options.max_frame_size must be in 16384..=16777215",
+            ));
+        }
         b = b.max_frame_size(val);
         raw.max_frame_size = Some(val);
     }
-    if let Some(v) = d.get_item("max_header_list_size")? {
+    if let Some(v) = py_get_non_none(d, "max_header_list_size")? {
         let val = v.extract::<u32>()?;
         b = b.max_header_list_size(val);
         raw.max_header_list_size = Some(val);
     }
-    if let Some(v) = d.get_item("enable_connect_protocol")? {
+    if let Some(v) = py_get_non_none(d, "enable_connect_protocol")? {
         let val = v.extract::<bool>()?;
         b = b.enable_connect_protocol(val);
         raw.enable_connect_protocol = Some(val);
     }
-    if let Some(v) = d.get_item("no_rfc7540_priorities")? {
+    if let Some(v) = py_get_non_none(d, "no_rfc7540_priorities")? {
         let val = v.extract::<bool>()?;
         b = b.no_rfc7540_priorities(val);
         raw.no_rfc7540_priorities = Some(val);
     }
-    if let Some(v) = d.get_item("initial_stream_id")? {
+    if let Some(v) = py_get_non_none(d, "initial_stream_id")? {
         let val = v.extract::<u32>()?;
+        if val == 0 || val > 0x7fff_ffff || val % 2 == 0 {
+            return Err(PyValueError::new_err(
+                "http2_options.initial_stream_id must be an odd 31-bit integer (1..=2147483647)",
+            ));
+        }
         b = b.initial_stream_id(val);
         raw.initial_stream_id = Some(val);
     }
-    if let Some(v) = d.get_item("adaptive_window")? {
+    if let Some(v) = py_get_non_none(d, "adaptive_window")? {
         b = b.adaptive_window(v.extract::<bool>()?);
     }
-    if let Some(v) = d.get_item("max_send_buf_size")? {
+    if let Some(v) = py_get_non_none(d, "max_send_buf_size")? {
         b = b.max_send_buf_size(v.extract::<usize>()?);
     }
-    if let Some(v) = d.get_item("keep_alive_interval")? {
+    if let Some(v) = py_get_non_none(d, "keep_alive_interval")? {
         b = b.keep_alive_interval(safe_duration(v.extract::<f64>()?, 0.1, 86_400.0));
     }
-    if let Some(v) = d.get_item("keep_alive_timeout")? {
+    if let Some(v) = py_get_non_none(d, "keep_alive_timeout")? {
         b = b.keep_alive_timeout(safe_duration(v.extract::<f64>()?, 0.1, 86_400.0));
     }
-    if let Some(v) = d.get_item("keep_alive_while_idle")? {
+    if let Some(v) = py_get_non_none(d, "keep_alive_while_idle")? {
         b = b.keep_alive_while_idle(v.extract::<bool>()?);
     }
-    if let Some(v) = d.get_item("settings_order")? {
+    if let Some(v) = py_get_non_none(d, "settings_order")? {
         let seq = v.downcast::<PyList>()?;
         let mut ids = Vec::with_capacity(seq.len());
         let mut raw_ids = Vec::with_capacity(seq.len());
@@ -1016,7 +1044,7 @@ pub(crate) fn parse_http2_options(
         b = b.settings_order(SettingsOrder::builder().extend(ids).build());
         raw.settings_order = Some(raw_ids);
     }
-    if let Some(v) = d.get_item("headers_pseudo_order")? {
+    if let Some(v) = py_get_non_none(d, "headers_pseudo_order")? {
         let names: Vec<String> = v.extract()?;
         let mut ids = Vec::with_capacity(names.len());
         let mut raw_ids = Vec::with_capacity(names.len());
@@ -1028,33 +1056,34 @@ pub(crate) fn parse_http2_options(
         b = b.headers_pseudo_order(PseudoOrder::builder().extend(ids).build());
         raw.headers_pseudo_order = Some(raw_ids);
     }
-    if let Some(v) = d.get_item("headers_stream_dependency")? {
+    if let Some(v) = py_get_non_none(d, "headers_stream_dependency")? {
         let (dep, raw_dep) = parse_stream_dependency(&v)?;
         b = b.headers_stream_dependency(dep);
         raw.headers_stream_dependency = Some(raw_dep);
     }
-    if let Some(v) = d.get_item("priorities")? {
+    if let Some(v) = py_get_non_none(d, "priorities")? {
         let seq = v.downcast::<PyList>()?;
         let mut pb = Priorities::builder();
         let mut raw_prios = Vec::with_capacity(seq.len());
         for item in seq.iter() {
             let pd = item.downcast::<PyDict>()?;
-            let sid: u32 = pd
-                .get_item("stream_id")?
+            let sid: u32 = py_get_non_none(pd, "stream_id")?
                 .ok_or_else(|| PyValueError::new_err("priority entry requires 'stream_id'"))?
                 .extract()?;
-            let dep_id: u32 = pd
-                .get_item("dependency_id")?
+            let dep_id: u32 = py_get_non_none(pd, "dependency_id")?
                 .map(|x| x.extract())
                 .transpose()?
                 .unwrap_or(0);
-            let weight: u8 = pd
-                .get_item("weight")?
+            if sid > 0x7fff_ffff || dep_id > 0x7fff_ffff {
+                return Err(PyValueError::new_err(
+                    "http2_options.priorities stream_id and dependency_id must be 31-bit integers (0..=2147483647)",
+                ));
+            }
+            let weight: u8 = py_get_non_none(pd, "weight")?
                 .map(|x| x.extract())
                 .transpose()?
                 .unwrap_or(0);
-            let exclusive: bool = pd
-                .get_item("exclusive")?
+            let exclusive: bool = py_get_non_none(pd, "exclusive")?
                 .map(|x| x.extract())
                 .transpose()?
                 .unwrap_or(false);
@@ -1073,61 +1102,61 @@ pub(crate) fn parse_http2_options(
 #[cfg(feature = "python")]
 pub(crate) fn parse_quic_options(d: &Bound<'_, PyDict>) -> PyResult<QuicOptions> {
     let mut q = QuicOptions::default();
-    if let Some(v) = d.get_item("receive_window")? {
+    if let Some(v) = py_get_non_none(d, "receive_window")? {
         let val = v.extract::<u32>()?;
         if val < 1024 {
             return Err(PyValueError::new_err("quic_options.receive_window must be >= 1024"));
         }
         q.receive_window = Some(val);
     }
-    if let Some(v) = d.get_item("stream_receive_window")? {
+    if let Some(v) = py_get_non_none(d, "stream_receive_window")? {
         let val = v.extract::<u32>()?;
         if val < 1024 {
             return Err(PyValueError::new_err("quic_options.stream_receive_window must be >= 1024"));
         }
         q.stream_receive_window = Some(val);
     }
-    if let Some(v) = d.get_item("send_window")? {
+    if let Some(v) = py_get_non_none(d, "send_window")? {
         let val = v.extract::<u64>()?;
         if val < 1024 {
             return Err(PyValueError::new_err("quic_options.send_window must be >= 1024"));
         }
         q.send_window = Some(val);
     }
-    if let Some(v) = d.get_item("max_concurrent_bidi_streams")? {
+    if let Some(v) = py_get_non_none(d, "max_concurrent_bidi_streams")? {
         let val = v.extract::<u32>()?;
         if val < 1 {
             return Err(PyValueError::new_err("quic_options.max_concurrent_bidi_streams must be >= 1"));
         }
         q.max_concurrent_bidi_streams = Some(val);
     }
-    if let Some(v) = d.get_item("max_concurrent_uni_streams")? {
+    if let Some(v) = py_get_non_none(d, "max_concurrent_uni_streams")? {
         let val = v.extract::<u32>()?;
         if val < 1 {
             return Err(PyValueError::new_err("quic_options.max_concurrent_uni_streams must be >= 1"));
         }
         q.max_concurrent_uni_streams = Some(val);
     }
-    if let Some(v) = d.get_item("max_idle_timeout")? {
+    if let Some(v) = py_get_non_none(d, "max_idle_timeout")? {
         q.max_idle_timeout = Some(safe_duration(v.extract::<f64>()?, 0.5, 3600.0));
     }
-    if let Some(v) = d.get_item("keep_alive_interval")? {
+    if let Some(v) = py_get_non_none(d, "keep_alive_interval")? {
         q.keep_alive_interval = Some(safe_duration(v.extract::<f64>()?, 0.5, 3600.0));
     }
-    if let Some(v) = d.get_item("send_grease")? {
+    if let Some(v) = py_get_non_none(d, "send_grease")? {
         q.send_grease = Some(v.extract::<bool>()?);
     }
-    if let Some(v) = d.get_item("max_field_section_size")? {
+    if let Some(v) = py_get_non_none(d, "max_field_section_size")? {
         let val = v.extract::<u64>()?;
         if val < 1024 {
             return Err(PyValueError::new_err("quic_options.max_field_section_size must be >= 1024"));
         }
         q.max_field_section_size = Some(val);
     }
-    if let Some(v) = d.get_item("enable_datagram")? {
+    if let Some(v) = py_get_non_none(d, "enable_datagram")? {
         q.enable_datagram = Some(v.extract::<bool>()?);
     }
-    if let Some(v) = d.get_item("enable_extended_connect")? {
+    if let Some(v) = py_get_non_none(d, "enable_extended_connect")? {
         q.enable_extended_connect = Some(v.extract::<bool>()?);
     }
     Ok(q)
@@ -1159,4 +1188,35 @@ pub(crate) fn parse_resolve_map(d: &Bound<'_, PyDict>) -> PyResult<Vec<(String, 
         out.push((domain, addrs));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn test_options_json_null_fields_and_h2_bounds() {
+        let quic_obj = json!({"send_grease": true, "receive_window": null, "max_idle_timeout": null});
+        let q = parse_quic_options_json(&quic_obj).unwrap();
+        assert_eq!(q.send_grease, Some(true));
+        assert_eq!(q.receive_window, None);
+
+        let tls_obj = json!({"alpn": null, "alps_protocols": null, "certificate_compressors": null});
+        assert!(parse_tls_options_json(&tls_obj).is_ok());
+
+        let bad_frame = json!({"max_frame_size": 1000});
+        assert!(parse_http2_options_json(&bad_frame).is_err());
+
+        let bad_even_sid = json!({"initial_stream_id": 2});
+        assert!(parse_http2_options_json(&bad_even_sid).is_err());
+
+        let bad_32bit_dep = json!({"headers_stream_dependency": {"stream_id": 2147483648u64}});
+        assert!(parse_http2_options_json(&bad_32bit_dep).is_err());
+
+        let ok_h2 = json!({"max_frame_size": 16384, "initial_stream_id": 3, "headers_pseudo_order": null});
+        let (_, raw) = parse_http2_options_json(&ok_h2).unwrap();
+        assert_eq!(raw.max_frame_size, Some(16384));
+        assert_eq!(raw.initial_stream_id, Some(3));
+    }
 }

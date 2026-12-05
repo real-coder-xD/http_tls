@@ -278,9 +278,19 @@ async fn resolve_h3_target(
 ) -> CoreResult<SocketAddr> {
     for (dom, addrs) in resolve_entries {
         if dom.eq_ignore_ascii_case(host) {
-            if let Some(&first) = addrs.first() {
-                let p = if first.port() == 0 { port } else { first.port() };
-                return Ok(SocketAddr::new(first.ip(), p));
+            let picked = match prefer_ipv6 {
+                Some(want_v6) => addrs.iter().find(|a| a.is_ipv6() == want_v6).copied(),
+                None => addrs.first().copied(),
+            };
+            if let Some(sa) = picked {
+                let p = if sa.port() == 0 { port } else { sa.port() };
+                return Ok(SocketAddr::new(sa.ip(), p));
+            }
+            if let Some(want_v6) = prefer_ipv6 {
+                return Err(CoreError::runtime(format!(
+                    "[connect] local_address family mismatch in resolve override for '{host}' (expected {})",
+                    if want_v6 { "IPv6" } else { "IPv4" }
+                )));
             }
         }
     }
@@ -377,6 +387,34 @@ impl PooledH3Conn {
     }
 }
 
+/// Drain an evicted or GOAWAY-closing pooled HTTP/3 connection for up to 5 seconds so active
+/// sibling streams can complete, then abort its driver task and close the Quinn endpoint/sockets.
+fn evict_and_drain(entry: PooledH3Conn) {
+    if !entry.is_alive() {
+        entry.close();
+        return;
+    }
+    tokio::spawn(async move {
+        let PooledH3Conn {
+            endpoint,
+            conn,
+            send_request,
+            mut driver_handle,
+            ..
+        } = entry;
+        drop(send_request);
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                _ = &mut driver_handle => {}
+                _ = conn.closed() => {}
+            }
+        })
+        .await;
+        driver_handle.abort();
+        endpoint.close(0u32.into(), b"evicted");
+    });
+}
+
 #[derive(Default)]
 pub(crate) struct H3PoolInner {
     pub(crate) conns: HashMap<H3PoolKey, PooledH3Conn>,
@@ -431,9 +469,13 @@ async fn acquire_h3_conn(
         .map(|(c, k)| hash_opt_bytes(Some(c)) ^ hash_opt_bytes(Some(k)).rotate_left(17))
         .unwrap_or(0);
     let ech_config_hash = hash_opt_bytes(spec.ech_config_list.as_deref());
+    let prefer_ipv6 = spec.local_address.map(|ip| ip.is_ipv6());
     let resolve_override = spec.resolve_entries.iter().find_map(|(dom, addrs)| {
         if dom.eq_ignore_ascii_case(clean_sni) || dom.eq_ignore_ascii_case(host) {
-            addrs.first().copied()
+            match prefer_ipv6 {
+                Some(want_v6) => addrs.iter().find(|a| a.is_ipv6() == want_v6).copied(),
+                None => addrs.first().copied(),
+            }
         } else {
             None
         }
@@ -542,22 +584,25 @@ async fn acquire_h3_conn(
     let chrome_alps = !lower_preset.starts_with("firefox")
         && !lower_preset.starts_with("tor")
         && !lower_preset.starts_with("safari");
-    let active_ech_hash = hash_opt_bytes(active_ech.as_deref());
-    let ticket_key = format!(
-        "quic:{}:{}:{}:{}:{:x}:{:x}:{:x}",
-        clean_sni.to_ascii_lowercase(),
-        port,
-        spec.verify,
-        chrome_alps,
-        ca_hash,
-        identity_hash,
-        active_ech_hash
-    );
+    let make_ticket_key = |ech_opt: Option<&[u8]>| {
+        let active_ech_hash = hash_opt_bytes(ech_opt);
+        format!(
+            "quic:{}:{}:{}:{}:{:x}:{:x}:{:x}",
+            clean_sni.to_ascii_lowercase(),
+            port,
+            spec.verify,
+            chrome_alps,
+            ca_hash,
+            identity_hash,
+            active_ech_hash
+        )
+    };
     let mut final_pair: Option<(quinn::Endpoint, quinn::Connection)> = None;
     let mut last_err: Option<CoreError> = None;
 
     // Up to 2 attempts: second attempt runs only if BoringSSL returns ECH retry configs.
     for ech_attempt in 0..2 {
+        let ticket_key = make_ticket_key(active_ech.as_deref());
         let ech_retry_out: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
         let client_cfg = build_h3_client_config(
             &spec.preset,
@@ -732,7 +777,9 @@ async fn acquire_h3_conn(
                     .min_by_key(|(_, e)| e.last_used)
                     .map(|(k, _)| k.clone())
                 {
-                    pool.conns.remove(&lru_key);
+                    if let Some(evicted) = pool.conns.remove(&lru_key) {
+                        evict_and_drain(evicted);
+                    }
                 }
             }
         }
@@ -789,19 +836,31 @@ async fn acquire_h3_conn(
 
 #[allow(dead_code)]
 #[derive(Clone, Default)]
-pub(crate) struct SharedVec(Arc<Mutex<Vec<u8>>>);
+pub(crate) struct SharedVec {
+    buf: Arc<Mutex<Vec<u8>>>,
+    total_written: Arc<std::sync::atomic::AtomicU64>,
+}
 
 #[allow(dead_code)]
 impl SharedVec {
     fn drain_bytes(&self) -> Vec<u8> {
-        let mut guard = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let mut guard = self.buf.lock().unwrap_or_else(|p| p.into_inner());
         std::mem::take(&mut *guard)
     }
 }
 
 impl Write for SharedVec {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let mut guard = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let prev = self
+            .total_written
+            .fetch_add(buf.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        if prev.saturating_add(buf.len() as u64) > MAX_DECOMPRESS_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Decompressed stream exceeds 256 MiB safety limit",
+            ));
+        }
+        let mut guard = self.buf.lock().unwrap_or_else(|p| p.into_inner());
         guard.extend_from_slice(buf);
         Ok(buf.len())
     }
@@ -812,130 +871,206 @@ impl Write for SharedVec {
 }
 
 #[allow(dead_code)]
-pub(crate) enum H3StreamDecoder {
-    Identity,
+enum SingleStreamStage {
     Gzip(flate2::write::MultiGzDecoder<SharedVec>, SharedVec),
-    /// Lazy deflate decoder: inspects first chunk to distinguish RFC 1950 zlib vs raw RFC 1951 deflate.
-    DeflateAuto,
+    /// Lazy deflate decoder: buffers up to 2 initial bytes to distinguish RFC 1950 zlib vs raw RFC 1951 deflate.
+    DeflateAuto(Vec<u8>),
     Zlib(flate2::write::ZlibDecoder<SharedVec>, SharedVec),
     RawDeflate(flate2::write::DeflateDecoder<SharedVec>, SharedVec),
     Brotli(Box<brotli::DecompressorWriter<SharedVec>>, SharedVec),
     Zstd(zstd::stream::write::Decoder<'static, SharedVec>, SharedVec),
 }
 
+impl SingleStreamStage {
+    fn looks_like_zlib_header(b0: u8, b1: u8) -> bool {
+        (b0 & 0x0f) == 8
+            && (b0 >> 4) <= 7
+            && (((b0 as u16) << 8) | (b1 as u16)).is_multiple_of(31)
+    }
+
+    fn push(&mut self, input: &[u8]) -> Result<Vec<u8>, String> {
+        if input.is_empty() {
+            return Ok(Vec::new());
+        }
+        if let Self::DeflateAuto(ref mut pending) = self {
+            pending.extend_from_slice(input);
+            if pending.len() < 2 {
+                return Ok(Vec::new());
+            }
+            let buf = std::mem::take(pending);
+            let try_zlib = Self::looks_like_zlib_header(buf[0], buf[1]);
+            if try_zlib {
+                let sink_z = SharedVec::default();
+                let mut zdec = flate2::write::ZlibDecoder::new(sink_z.clone());
+                if zdec.write_all(&buf).is_ok() {
+                    let _ = zdec.flush();
+                    let out = sink_z.drain_bytes();
+                    *self = Self::Zlib(zdec, sink_z);
+                    return Ok(out);
+                }
+            }
+            let sink_r = SharedVec::default();
+            let mut rdec = flate2::write::DeflateDecoder::new(sink_r.clone());
+            rdec.write_all(&buf)
+                .map_err(|e| format!("[request] Stream deflate decode failed: {e}"))?;
+            let _ = rdec.flush();
+            let out = sink_r.drain_bytes();
+            *self = Self::RawDeflate(rdec, sink_r);
+            return Ok(out);
+        }
+        match self {
+            Self::DeflateAuto(_) => unreachable!(),
+            Self::Gzip(dec, sink) => {
+                dec.write_all(input)
+                    .map_err(|e| format!("[request] Stream gzip decode failed: {e}"))?;
+                let _ = dec.flush();
+                Ok(sink.drain_bytes())
+            }
+            Self::Zlib(dec, sink) => {
+                dec.write_all(input)
+                    .map_err(|e| format!("[request] Stream zlib decode failed: {e}"))?;
+                let _ = dec.flush();
+                Ok(sink.drain_bytes())
+            }
+            Self::RawDeflate(dec, sink) => {
+                dec.write_all(input)
+                    .map_err(|e| format!("[request] Stream raw deflate decode failed: {e}"))?;
+                let _ = dec.flush();
+                Ok(sink.drain_bytes())
+            }
+            Self::Brotli(dec, sink) => {
+                dec.write_all(input)
+                    .map_err(|e| format!("[request] Stream brotli decode failed: {e}"))?;
+                let _ = dec.flush();
+                Ok(sink.drain_bytes())
+            }
+            Self::Zstd(dec, sink) => {
+                dec.write_all(input)
+                    .map_err(|e| format!("[request] Stream zstd decode failed: {e}"))?;
+                let _ = dec.flush();
+                Ok(sink.drain_bytes())
+            }
+        }
+    }
+
+    fn finish(self) -> Vec<u8> {
+        match self {
+            Self::DeflateAuto(pending) => {
+                if pending.is_empty() {
+                    return Vec::new();
+                }
+                let sink_r = SharedVec::default();
+                let mut rdec = flate2::write::DeflateDecoder::new(sink_r.clone());
+                let _ = rdec.write_all(&pending);
+                let _ = rdec.try_finish();
+                drop(rdec);
+                sink_r.drain_bytes()
+            }
+            Self::Gzip(mut dec, sink) => {
+                let _ = dec.try_finish();
+                drop(dec);
+                sink.drain_bytes()
+            }
+            Self::Zlib(mut dec, sink) => {
+                let _ = dec.try_finish();
+                drop(dec);
+                sink.drain_bytes()
+            }
+            Self::RawDeflate(mut dec, sink) => {
+                let _ = dec.try_finish();
+                drop(dec);
+                sink.drain_bytes()
+            }
+            Self::Brotli(mut dec, sink) => {
+                let _ = dec.flush();
+                drop(dec);
+                sink.drain_bytes()
+            }
+            Self::Zstd(mut dec, sink) => {
+                let _ = dec.flush();
+                drop(dec);
+                sink.drain_bytes()
+            }
+        }
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) struct H3StreamDecoder {
+    stages: Vec<SingleStreamStage>,
+}
+
 #[allow(dead_code)]
 impl H3StreamDecoder {
     pub(crate) fn from_encoding(content_encoding: Option<&str>) -> Self {
-        let enc = match content_encoding {
-            Some(s) => s.rsplit(',').next().unwrap_or("").trim().to_ascii_lowercase(),
-            None => return Self::Identity,
+        let Some(raw) = content_encoding else {
+            return Self { stages: Vec::new() };
         };
-        if enc == "gzip" || enc == "x-gzip" {
-            let sink = SharedVec::default();
-            Self::Gzip(flate2::write::MultiGzDecoder::new(sink.clone()), sink)
-        } else if enc == "deflate" {
-            Self::DeflateAuto
-        } else if enc == "br" {
-            let sink = SharedVec::default();
-            Self::Brotli(Box::new(brotli::DecompressorWriter::new(sink.clone(), 4096)), sink)
-        } else if enc == "zstd" {
-            let sink = SharedVec::default();
-            match zstd::stream::write::Decoder::new(sink.clone()) {
-                Ok(dec) => Self::Zstd(dec, sink),
-                Err(_) => Self::Identity,
+        // RFC 9110 §8.4: decode stacked encodings in reverse order (last applied -> first decoded).
+        let mut stages = Vec::new();
+        for tok in raw.rsplit(',') {
+            let enc = tok.trim().to_ascii_lowercase();
+            if enc.is_empty() || enc == "identity" {
+                continue;
             }
-        } else {
-            Self::Identity
+            if enc == "gzip" || enc == "x-gzip" {
+                let sink = SharedVec::default();
+                stages.push(SingleStreamStage::Gzip(
+                    flate2::write::MultiGzDecoder::new(sink.clone()),
+                    sink,
+                ));
+            } else if enc == "deflate" {
+                stages.push(SingleStreamStage::DeflateAuto(Vec::with_capacity(2)));
+            } else if enc == "br" {
+                let sink = SharedVec::default();
+                stages.push(SingleStreamStage::Brotli(
+                    Box::new(brotli::DecompressorWriter::new(sink.clone(), 4096)),
+                    sink,
+                ));
+            } else if enc == "zstd" {
+                let sink = SharedVec::default();
+                if let Ok(dec) = zstd::stream::write::Decoder::new(sink.clone()) {
+                    stages.push(SingleStreamStage::Zstd(dec, sink));
+                }
+            } else {
+                // Unknown outer encoding: stop decoding so bytes pass through untouched.
+                stages.clear();
+                break;
+            }
         }
+        Self { stages }
     }
 
     pub(crate) fn push(&mut self, input: &[u8]) -> Result<Bytes, String> {
         if input.is_empty() {
             return Ok(Bytes::new());
         }
-        if matches!(self, Self::DeflateAuto) {
-            let sink_z = SharedVec::default();
-            let mut zdec = flate2::write::ZlibDecoder::new(sink_z.clone());
-            if zdec.write_all(input).is_ok() {
-                let _ = zdec.flush();
-                let out = Bytes::from(sink_z.drain_bytes());
-                *self = Self::Zlib(zdec, sink_z);
-                return Ok(out);
-            }
-            let sink_r = SharedVec::default();
-            let mut rdec = flate2::write::DeflateDecoder::new(sink_r.clone());
-            rdec.write_all(input)
-                .map_err(|e| format!("[request] Stream deflate decode failed: {e}"))?;
-            let _ = rdec.flush();
-            let out = Bytes::from(sink_r.drain_bytes());
-            *self = Self::RawDeflate(rdec, sink_r);
-            return Ok(out);
+        if self.stages.is_empty() {
+            return Ok(Bytes::copy_from_slice(input));
         }
-        match self {
-            Self::Identity => Ok(Bytes::copy_from_slice(input)),
-            Self::DeflateAuto => unreachable!(),
-            Self::Gzip(dec, sink) => {
-                dec.write_all(input)
-                    .map_err(|e| format!("[request] Stream gzip decode failed: {e}"))?;
-                let _ = dec.flush();
-                Ok(Bytes::from(sink.drain_bytes()))
+        let mut cur = input.to_vec();
+        for stage in &mut self.stages {
+            if cur.is_empty() {
+                break;
             }
-            Self::Zlib(dec, sink) => {
-                dec.write_all(input)
-                    .map_err(|e| format!("[request] Stream zlib decode failed: {e}"))?;
-                let _ = dec.flush();
-                Ok(Bytes::from(sink.drain_bytes()))
-            }
-            Self::RawDeflate(dec, sink) => {
-                dec.write_all(input)
-                    .map_err(|e| format!("[request] Stream raw deflate decode failed: {e}"))?;
-                let _ = dec.flush();
-                Ok(Bytes::from(sink.drain_bytes()))
-            }
-            Self::Brotli(dec, sink) => {
-                dec.write_all(input)
-                    .map_err(|e| format!("[request] Stream brotli decode failed: {e}"))?;
-                let _ = dec.flush();
-                Ok(Bytes::from(sink.drain_bytes()))
-            }
-            Self::Zstd(dec, sink) => {
-                dec.write_all(input)
-                    .map_err(|e| format!("[request] Stream zstd decode failed: {e}"))?;
-                let _ = dec.flush();
-                Ok(Bytes::from(sink.drain_bytes()))
-            }
+            cur = stage.push(&cur)?;
         }
+        Ok(Bytes::from(cur))
     }
 
     pub(crate) fn finish(self) -> Bytes {
-        match self {
-            Self::Identity | Self::DeflateAuto => Bytes::new(),
-            Self::Gzip(mut dec, sink) => {
-                let _ = dec.try_finish();
-                drop(dec);
-                Bytes::from(sink.drain_bytes())
-            }
-            Self::Zlib(mut dec, sink) => {
-                let _ = dec.try_finish();
-                drop(dec);
-                Bytes::from(sink.drain_bytes())
-            }
-            Self::RawDeflate(mut dec, sink) => {
-                let _ = dec.try_finish();
-                drop(dec);
-                Bytes::from(sink.drain_bytes())
-            }
-            Self::Brotli(mut dec, sink) => {
-                let _ = dec.flush();
-                drop(dec);
-                Bytes::from(sink.drain_bytes())
-            }
-            Self::Zstd(mut dec, sink) => {
-                let _ = dec.flush();
-                drop(dec);
-                Bytes::from(sink.drain_bytes())
-            }
+        if self.stages.is_empty() {
+            return Bytes::new();
         }
+        let mut cur: Vec<u8> = Vec::new();
+        for mut stage in self.stages {
+            if !cur.is_empty() {
+                cur = stage.push(&cur).unwrap_or_default();
+            }
+            let tail = stage.finish();
+            cur.extend_from_slice(&tail);
+        }
+        Bytes::from(cur)
     }
 }
 
@@ -1062,15 +1197,18 @@ async fn open_h3_single_hop(
         )
         .await?;
 
-        let evict_if_dead = |pool: &mut H3PoolInner| {
-            let should_evict = pool
+        // Unconditionally evict a reused connection on failure (handles server GOAWAY where
+        // `conn.close_reason()` is still None while new streams are rejected), draining safely
+        // so in-flight sibling streams finish without leaking sockets/tasks.
+        let evict_reused = |pool: &mut H3PoolInner| {
+            let matches_id = pool
                 .conns
                 .get(&key)
-                .map(|e| e.conn.stable_id() == conn_id && !e.is_alive())
+                .map(|e| e.conn.stable_id() == conn_id)
                 .unwrap_or(false);
-            if should_evict {
+            if matches_id {
                 if let Some(stale) = pool.conns.remove(&key) {
-                    stale.close();
+                    evict_and_drain(stale);
                 }
             }
         };
@@ -1107,7 +1245,7 @@ async fn open_h3_single_hop(
             Err(e) => {
                 if reused && attempt == 0 {
                     let mut pool = h3_pool.lock().await;
-                    evict_if_dead(&mut pool);
+                    evict_reused(&mut pool);
                     continue;
                 }
                 return Err(CoreError::runtime(format!(
@@ -1121,7 +1259,7 @@ async fn open_h3_single_hop(
                 if let Err(e) = stream.send_data(Bytes::copy_from_slice(body_bytes)).await {
                     if reused && attempt == 0 && is_idempotent {
                         let mut pool = h3_pool.lock().await;
-                        evict_if_dead(&mut pool);
+                        evict_reused(&mut pool);
                         continue;
                     }
                     return Err(CoreError::runtime(format!(
@@ -1133,7 +1271,7 @@ async fn open_h3_single_hop(
         if let Err(e) = stream.finish().await {
             if reused && attempt == 0 && is_idempotent {
                 let mut pool = h3_pool.lock().await;
-                evict_if_dead(&mut pool);
+                evict_reused(&mut pool);
                 continue;
             }
             return Err(CoreError::runtime(format!(
@@ -1146,7 +1284,7 @@ async fn open_h3_single_hop(
             Err(e) => {
                 if reused && attempt == 0 && is_idempotent {
                     let mut pool = h3_pool.lock().await;
-                    evict_if_dead(&mut pool);
+                    evict_reused(&mut pool);
                     continue;
                 }
                 return Err(CoreError::runtime(format!(
@@ -1527,5 +1665,53 @@ pub(crate) async fn execute_h3_stream(
     match tokio::time::timeout(total_timeout, open_fut).await {
         Ok(res) => res,
         Err(_) => Err(CoreError::runtime("[timeout] HTTP/3 stream timed out")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn test_h3_stream_decoder_stacked_and_one_byte_raw_deflate() {
+        // 1. Stacked Content-Encoding: gzip, identity
+        let payload = b"hello stacked http3 world";
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(payload).unwrap();
+        let compressed = gz.finish().unwrap();
+
+        let mut dec = H3StreamDecoder::from_encoding(Some("gzip, identity"));
+        let mut out = Vec::new();
+        out.extend_from_slice(&dec.push(&compressed[..5]).unwrap());
+        out.extend_from_slice(&dec.push(&compressed[5..]).unwrap());
+        out.extend_from_slice(&dec.finish());
+        assert_eq!(out, payload);
+
+        // 2. Raw deflate fed 1 byte at a time (must not misdetect as zlib on 1-byte first chunk)
+        let mut raw_enc = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        raw_enc.write_all(payload).unwrap();
+        let raw_deflate = raw_enc.finish().unwrap();
+
+        let mut d_raw = H3StreamDecoder::from_encoding(Some("deflate"));
+        let mut out_raw = Vec::new();
+        for b in &raw_deflate {
+            out_raw.extend_from_slice(&d_raw.push(std::slice::from_ref(b)).unwrap());
+        }
+        out_raw.extend_from_slice(&d_raw.finish());
+        assert_eq!(out_raw, payload);
+
+        // 3. Zlib-wrapped deflate fed 1 byte at a time
+        let mut z_enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        z_enc.write_all(payload).unwrap();
+        let zlib_bytes = z_enc.finish().unwrap();
+
+        let mut d_zlib = H3StreamDecoder::from_encoding(Some("deflate"));
+        let mut out_zlib = Vec::new();
+        for b in &zlib_bytes {
+            out_zlib.extend_from_slice(&d_zlib.push(std::slice::from_ref(b)).unwrap());
+        }
+        out_zlib.extend_from_slice(&d_zlib.finish());
+        assert_eq!(out_zlib, payload);
     }
 }

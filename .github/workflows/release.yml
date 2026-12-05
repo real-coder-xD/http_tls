@@ -57,19 +57,16 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             run_tests: true
-            test_pythons: '3.12'
           # Linux x86_64 (AlmaLinux 8 manylinux_2_28 + BoringSSL)
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             manylinux: 2_28
             run_tests: true
-            test_pythons: '3.9,3.12,3.14'
           # Linux aarch64 (native ARM64 runner + manylinux_2_28 + BoringSSL)
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             manylinux: 2_28
             run_tests: true
-            test_pythons: '3.12'
           # macOS Apple Silicon + Intel (single runner: avoids 4-way macOS runner contention)
           - os: macos-latest
             target: aarch64-apple-darwin
@@ -77,7 +74,6 @@ jobs:
             extra_target: x86_64-apple-darwin
             label: aarch64 + x86_64
             run_tests: true
-            test_pythons: '3.12'
 
     steps:
       - uses: actions/checkout@v4

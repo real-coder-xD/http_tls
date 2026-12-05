@@ -629,35 +629,34 @@ fn unquote_literal(s: &str) -> Option<String> {
     Some(inner.to_string())
 }
 
-fn eval_xpath_string_expr_d(node: &NodeRef<'_>, expr: &str, depth: usize) -> String {
+fn eval_xpath_opt_string_d(node: &NodeRef<'_>, expr: &str, depth: usize) -> Option<String> {
     if depth > MAX_EXPR_DEPTH {
-        return String::new();
+        return None;
     }
     let e = expr.trim();
     if let Some(lit) = unquote_literal(e) {
-        return lit;
+        return Some(lit);
     }
     if e == "." || e == "string(.)" {
-        return node.text().to_string();
+        return Some(node.text().to_string());
     }
     if e == "text()" {
         let direct = direct_text_children(node).join("");
         if !direct.is_empty() {
-            return direct;
+            return Some(direct);
         }
-        return node.text().to_string();
+        let all = node.text().to_string();
+        return if all.is_empty() { None } else { Some(all) };
     }
     if e == "name()" || e == "local-name()" {
-        return node
-            .node_name()
-            .map(|n| n.to_string().to_ascii_lowercase())
-            .unwrap_or_default();
+        return Some(
+            node.node_name()
+                .map(|n| n.to_string().to_ascii_lowercase())
+                .unwrap_or_default(),
+        );
     }
     if let Some(attr) = e.strip_prefix('@') {
-        return node
-            .attr(attr.trim())
-            .map(|v| v.to_string())
-            .unwrap_or_default();
+        return node.attr(attr.trim()).map(|v| v.to_string());
     }
     if let Some(inner) = strip_func_call(e, "normalize-space") {
         let val = if inner.is_empty() {
@@ -665,10 +664,14 @@ fn eval_xpath_string_expr_d(node: &NodeRef<'_>, expr: &str, depth: usize) -> Str
         } else {
             eval_xpath_string_expr_d(node, inner, depth + 1)
         };
-        return normalize_ws(&val);
+        return Some(normalize_ws(&val));
     }
     if let Some(inner) = strip_func_call(e, "string") {
-        return eval_xpath_string_expr_d(node, if inner.is_empty() { "." } else { inner }, depth + 1);
+        return Some(eval_xpath_string_expr_d(
+            node,
+            if inner.is_empty() { "." } else { inner },
+            depth + 1,
+        ));
     }
     if let Some(inner) = strip_func_call(e, "substring-before") {
         let args = split_top_level(inner, ',');
@@ -676,12 +679,13 @@ fn eval_xpath_string_expr_d(node: &NodeRef<'_>, expr: &str, depth: usize) -> Str
             let hay = eval_xpath_string_expr_d(node, &args[0], depth + 1);
             let sep = eval_xpath_string_expr_d(node, &args[1], depth + 1);
             if sep.is_empty() {
-                return String::new();
+                return Some(String::new());
             }
-            return hay
-                .find(&sep)
-                .map(|idx| hay[..idx].to_string())
-                .unwrap_or_default();
+            return Some(
+                hay.find(&sep)
+                    .map(|idx| hay[..idx].to_string())
+                    .unwrap_or_default(),
+            );
         }
     }
     if let Some(inner) = strip_func_call(e, "substring-after") {
@@ -690,31 +694,36 @@ fn eval_xpath_string_expr_d(node: &NodeRef<'_>, expr: &str, depth: usize) -> Str
             let hay = eval_xpath_string_expr_d(node, &args[0], depth + 1);
             let sep = eval_xpath_string_expr_d(node, &args[1], depth + 1);
             if sep.is_empty() {
-                return hay;
+                return Some(hay);
             }
-            return hay
-                .find(&sep)
-                .map(|idx| hay[idx + sep.len()..].to_string())
-                .unwrap_or_default();
+            return Some(
+                hay.find(&sep)
+                    .map(|idx| hay[idx + sep.len()..].to_string())
+                    .unwrap_or_default(),
+            );
         }
     }
     // Child/subpath or absolute XPath string value (e.g. `span`, `.//a/@href`, `//meta/@content`)
     if let Ok((is_abs, steps)) = parse_xpath_steps(e) {
         let start_id = if is_abs { node.tree.root().id } else { node.id };
-        if let Ok(vals) = eval_steps_from_nodes(node.tree, vec![start_id], &steps) {
+        if let Ok(vals) = eval_steps_from_nodes_d(node.tree, vec![start_id], &steps, depth + 1) {
             for v in vals {
                 match v {
-                    XPathValue::Str(s) => return s,
+                    XPathValue::Str(s) => return Some(s),
                     XPathValue::Node(id) => {
                         if let Some(nr) = node.tree.get(&id) {
-                            return nr.text().to_string();
+                            return Some(nr.text().to_string());
                         }
                     }
                 }
             }
         }
     }
-    String::new()
+    None
+}
+
+fn eval_xpath_string_expr_d(node: &NodeRef<'_>, expr: &str, depth: usize) -> String {
+    eval_xpath_opt_string_d(node, expr, depth).unwrap_or_default()
 }
 
 /// Find the rightmost top-level binary `+` or `-` operator (outside quotes/parens/brackets),
@@ -798,7 +807,7 @@ fn eval_xpath_number_expr_d(
     if let Some(inner) = strip_func_call(e, "count") {
         if let Ok((is_abs, steps)) = parse_xpath_steps(inner) {
             let start_id = if is_abs { node.tree.root().id } else { node.id };
-            if let Ok(vals) = eval_steps_from_nodes(node.tree, vec![start_id], &steps) {
+            if let Ok(vals) = eval_steps_from_nodes_d(node.tree, vec![start_id], &steps, depth + 1) {
                 return Some(vals.len() as f64);
             }
         }
@@ -883,10 +892,6 @@ fn unwrap_outer_parens(s: &str) -> &str {
     }
 }
 
-fn eval_xpath_predicate(node: &NodeRef<'_>, pred: &str, pos: usize, last: usize) -> bool {
-    eval_xpath_predicate_d(node, pred, pos, last, 0)
-}
-
 fn eval_xpath_predicate_d(
     node: &NodeRef<'_>,
     pred: &str,
@@ -936,10 +941,30 @@ fn eval_xpath_predicate_d(
             let num_l = eval_xpath_number_expr_d(node, lhs, pos, last, depth + 1);
             let num_r = eval_xpath_number_expr_d(node, rhs, pos, last, depth + 1);
             if matches!(op, "<=" | ">=" | "<" | ">") || num_l.is_some() || num_r.is_some() {
-                let a = num_l
-                    .or_else(|| eval_xpath_string_expr_d(node, lhs, depth + 1).trim().parse::<f64>().ok());
-                let b = num_r
-                    .or_else(|| eval_xpath_string_expr_d(node, rhs, depth + 1).trim().parse::<f64>().ok());
+                let opt_l = if num_l.is_some() {
+                    None
+                } else {
+                    Some(eval_xpath_opt_string_d(node, lhs, depth + 1))
+                };
+                let opt_r = if num_r.is_some() {
+                    None
+                } else {
+                    Some(eval_xpath_opt_string_d(node, rhs, depth + 1))
+                };
+                // XPath 1.0 §3.4: comparing an empty node-set with any value is always false (even for `!=`).
+                if matches!(opt_l, Some(None)) || matches!(opt_r, Some(None)) {
+                    return false;
+                }
+                let a = num_l.or_else(|| {
+                    opt_l
+                        .flatten()
+                        .and_then(|s| s.trim().parse::<f64>().ok())
+                });
+                let b = num_r.or_else(|| {
+                    opt_r
+                        .flatten()
+                        .and_then(|s| s.trim().parse::<f64>().ok())
+                });
                 return match (a, b) {
                     (Some(x), Some(y)) => match op {
                         "=" => (x - y).abs() < 1e-9,
@@ -953,11 +978,15 @@ fn eval_xpath_predicate_d(
                     _ => op == "!=",
                 };
             }
-            let sa = eval_xpath_string_expr_d(node, lhs, depth + 1);
-            let sb = eval_xpath_string_expr_d(node, rhs, depth + 1);
-            return match op {
-                "=" => sa == sb,
-                "!=" => sa != sb,
+            let sa = eval_xpath_opt_string_d(node, lhs, depth + 1);
+            let sb = eval_xpath_opt_string_d(node, rhs, depth + 1);
+            return match (sa, sb) {
+                (Some(a), Some(b)) => match op {
+                    "=" => a == b,
+                    "!=" => a != b,
+                    _ => false,
+                },
+                // Empty node-set comparison is always false in XPath 1.0
                 _ => false,
             };
         }
@@ -997,7 +1026,7 @@ fn eval_xpath_predicate_d(
     // 8. Child/subpath or absolute existence `[span]`, `[a[@href]]`, `[//h1]`
     if let Ok((is_abs, steps)) = parse_xpath_steps(e) {
         let start_id = if is_abs { node.tree.root().id } else { node.id };
-        if let Ok(vals) = eval_steps_from_nodes(node.tree, vec![start_id], &steps) {
+        if let Ok(vals) = eval_steps_from_nodes_d(node.tree, vec![start_id], &steps, depth + 1) {
             return !vals.is_empty();
         }
     }
@@ -1021,18 +1050,45 @@ fn node_matches_test(node: &NodeRef<'_>, test: &XPathNodeTest) -> bool {
     }
 }
 
-fn eval_steps_from_nodes(
+fn filter_str_predicates(mut items: Vec<String>, predicates: &[String]) -> Vec<String> {
+    for p in predicates {
+        let total = items.len();
+        let pt = p.trim();
+        let mut filtered = Vec::new();
+        for (i, s) in items.into_iter().enumerate() {
+            let pos = i + 1;
+            let keep = if let Ok(n) = pt.parse::<usize>() {
+                pos == n
+            } else if pt == "last()" {
+                pos == total
+            } else {
+                true
+            };
+            if keep {
+                filtered.push(s);
+            }
+        }
+        items = filtered;
+    }
+    items
+}
+
+fn eval_steps_from_nodes_d(
     tree: &dom_query::Tree,
     initial: Vec<NodeId>,
     steps: &[XPathStep],
+    depth: usize,
 ) -> Result<Vec<XPathValue>, String> {
+    if depth > MAX_EXPR_DEPTH {
+        return Ok(Vec::new());
+    }
     let mut current: Vec<NodeId> = initial;
     let mut str_results: Option<Vec<String>> = None;
 
     for (step_idx, step) in steps.iter().enumerate() {
         let is_last_step = step_idx + 1 == steps.len();
 
-        // Attribute extraction step (`@href`, `@*`)
+        // Attribute extraction step (`@href`, `@*`) — apply predicates per context node
         if matches!(step.axis, XPathAxis::Attribute) {
             let mut strs = Vec::new();
             for &nid in &current {
@@ -1040,42 +1096,24 @@ fn eval_steps_from_nodes(
                 if !nr.is_element() {
                     continue;
                 }
+                let mut per_node = Vec::new();
                 match &step.test {
                     XPathNodeTest::Attr(name) => {
                         if let Some(val) = nr.attr(name) {
-                            strs.push(val.to_string());
+                            per_node.push(val.to_string());
                         }
                     }
                     XPathNodeTest::AnyAttr => {
                         for attr in nr.attrs() {
-                            strs.push(attr.value.to_string());
+                            per_node.push(attr.value.to_string());
                         }
                     }
                     _ => {}
                 }
-            }
-            if !step.predicates.is_empty() {
-                let total = strs.len();
-                let mut filtered = Vec::new();
-                for (i, s) in strs.into_iter().enumerate() {
-                    let pos = i + 1;
-                    let mut keep = true;
-                    for p in &step.predicates {
-                        if let Ok(n) = p.trim().parse::<usize>() {
-                            if pos != n {
-                                keep = false;
-                                break;
-                            }
-                        } else if p.trim() == "last()" && pos != total {
-                            keep = false;
-                            break;
-                        }
-                    }
-                    if keep {
-                        filtered.push(s);
-                    }
+                if !step.predicates.is_empty() {
+                    per_node = filter_str_predicates(per_node, &step.predicates);
                 }
-                strs = filtered;
+                strs.extend(per_node);
             }
             str_results = Some(strs);
             current.clear();
@@ -1085,39 +1123,92 @@ fn eval_steps_from_nodes(
             break;
         }
 
-        // Text extraction step (`text()`)
+        // Text extraction step (`text()`) — traverse full axis and apply predicates per context node
         if matches!(step.test, XPathNodeTest::Text) {
             let mut strs = Vec::new();
             for &nid in &current {
                 let Some(nr) = tree.get(&nid) else { continue };
-                let texts = match step.axis {
-                    XPathAxis::Descendant | XPathAxis::DescendantOrSelf => all_text_descendants(&nr),
-                    _ => direct_text_children(&nr),
-                };
-                strs.extend(texts);
-            }
-            if !step.predicates.is_empty() {
-                let total = strs.len();
-                let mut filtered = Vec::new();
-                for (i, s) in strs.into_iter().enumerate() {
-                    let pos = i + 1;
-                    let mut keep = true;
-                    for p in &step.predicates {
-                        if let Ok(n) = p.trim().parse::<usize>() {
-                            if pos != n {
-                                keep = false;
-                                break;
-                            }
-                        } else if p.trim() == "last()" && pos != total {
-                            keep = false;
-                            break;
+                let mut per_node: Vec<String> = match step.axis {
+                    XPathAxis::SelfAxis => {
+                        if nr.is_text() {
+                            vec![nr.text().to_string()]
+                        } else {
+                            Vec::new()
                         }
                     }
-                    if keep {
-                        filtered.push(s);
+                    XPathAxis::Child => direct_text_children(&nr),
+                    XPathAxis::Descendant => all_text_descendants(&nr),
+                    XPathAxis::DescendantOrSelf => {
+                        let mut out = Vec::new();
+                        if nr.is_text() {
+                            out.push(nr.text().to_string());
+                        }
+                        out.extend(all_text_descendants(&nr));
+                        out
                     }
+                    XPathAxis::FollowingSibling => {
+                        let mut out = Vec::new();
+                        let mut cur_sib = nr.next_sibling();
+                        while let Some(sib) = cur_sib {
+                            if sib.is_text() {
+                                out.push(sib.text().to_string());
+                            }
+                            cur_sib = sib.next_sibling();
+                        }
+                        out
+                    }
+                    XPathAxis::PrecedingSibling => {
+                        let mut out = Vec::new();
+                        let mut cur_sib = nr.prev_sibling();
+                        while let Some(sib) = cur_sib {
+                            if sib.is_text() {
+                                out.push(sib.text().to_string());
+                            }
+                            cur_sib = sib.prev_sibling();
+                        }
+                        out
+                    }
+                    XPathAxis::Following => {
+                        let mut out = Vec::new();
+                        let mut chain = vec![nr];
+                        chain.extend(nr.ancestors(None));
+                        for anc in chain {
+                            let mut cur_sib = anc.next_sibling();
+                            while let Some(sib) = cur_sib {
+                                if sib.is_text() {
+                                    out.push(sib.text().to_string());
+                                }
+                                out.extend(all_text_descendants(&sib));
+                                cur_sib = sib.next_sibling();
+                            }
+                        }
+                        out
+                    }
+                    XPathAxis::Preceding => {
+                        let mut out = Vec::new();
+                        let mut chain = vec![nr];
+                        chain.extend(nr.ancestors(None));
+                        for anc in chain {
+                            let mut cur_sib = anc.prev_sibling();
+                            while let Some(sib) = cur_sib {
+                                let descs = all_text_descendants(&sib);
+                                out.extend(descs.into_iter().rev());
+                                if sib.is_text() {
+                                    out.push(sib.text().to_string());
+                                }
+                                cur_sib = sib.prev_sibling();
+                            }
+                        }
+                        out
+                    }
+                    XPathAxis::Parent | XPathAxis::Ancestor | XPathAxis::AncestorOrSelf | XPathAxis::Attribute => {
+                        Vec::new()
+                    }
+                };
+                if !step.predicates.is_empty() {
+                    per_node = filter_str_predicates(per_node, &step.predicates);
                 }
-                strs = filtered;
+                strs.extend(per_node);
             }
             str_results = Some(strs);
             current.clear();
@@ -1253,7 +1344,7 @@ fn eval_steps_from_nodes(
                 let mut filtered = Vec::with_capacity(candidates.len());
                 for (i, cid) in candidates.into_iter().enumerate() {
                     if let Some(cnr) = tree.get(&cid) {
-                        if eval_xpath_predicate(&cnr, pred, i + 1, last) {
+                        if eval_xpath_predicate_d(&cnr, pred, i + 1, last, depth + 1) {
                             filtered.push(cid);
                         }
                     }
@@ -1321,6 +1412,18 @@ fn eval_xpath_branch(
     context_id: NodeId,
     branch: &str,
 ) -> Result<Vec<XPathValue>, String> {
+    eval_xpath_branch_d(tree, context_id, branch, 0)
+}
+
+fn eval_xpath_branch_d(
+    tree: &dom_query::Tree,
+    context_id: NodeId,
+    branch: &str,
+    depth: usize,
+) -> Result<Vec<XPathValue>, String> {
+    if depth > MAX_EXPR_DEPTH {
+        return Err("XPath expression exceeds maximum nesting depth".to_string());
+    }
     let trimmed = branch.trim();
     if trimmed.is_empty() {
         return Ok(Vec::new());
@@ -1329,7 +1432,7 @@ fn eval_xpath_branch(
     // Support parenthesized XPath groups such as `(//div[@class='card'])[1]/@data-id`
     if trimmed.starts_with('(') {
         let bytes = trimmed.as_bytes();
-        let mut depth = 0i32;
+        let mut pdepth = 0i32;
         let mut quote: Option<u8> = None;
         let mut close_idx = None;
         for (i, &b) in bytes.iter().enumerate() {
@@ -1341,10 +1444,10 @@ fn eval_xpath_branch(
             }
             match b {
                 b'\'' | b'"' => quote = Some(b),
-                b'(' => depth += 1,
+                b'(' => pdepth += 1,
                 b')' => {
-                    depth -= 1;
-                    if depth == 0 {
+                    pdepth -= 1;
+                    if pdepth == 0 {
                         close_idx = Some(i);
                         break;
                     }
@@ -1361,7 +1464,7 @@ fn eval_xpath_branch(
         let mut group_vals = Vec::new();
         let mut seen = HashSet::new();
         for sub in split_top_level(inner, '|') {
-            for v in eval_xpath_branch(tree, context_id, &sub)? {
+            for v in eval_xpath_branch_d(tree, context_id, &sub, depth + 1)? {
                 match &v {
                     XPathValue::Node(id) => {
                         if seen.insert(*id) {
@@ -1382,7 +1485,7 @@ fn eval_xpath_branch(
                 let keep = match &val {
                     XPathValue::Node(nid) => tree
                         .get(nid)
-                        .map(|nr| eval_xpath_predicate(&nr, pred, pos, total))
+                        .map(|nr| eval_xpath_predicate_d(&nr, pred, pos, total, depth + 1))
                         .unwrap_or(false),
                     XPathValue::Str(_) => {
                         if let Ok(n) = pred.trim().parse::<usize>() {
@@ -1424,12 +1527,12 @@ fn eval_xpath_branch(
             rel_expr.to_string()
         };
         let (_, steps) = parse_xpath_steps(&step_expr)?;
-        return eval_steps_from_nodes(tree, node_ids, &steps);
+        return eval_steps_from_nodes_d(tree, node_ids, &steps, depth + 1);
     }
 
     let (is_abs, steps) = parse_xpath_steps(trimmed)?;
     let start_id = if is_abs { tree.root().id } else { context_id };
-    eval_steps_from_nodes(tree, vec![start_id], &steps)
+    eval_steps_from_nodes_d(tree, vec![start_id], &steps, depth + 1)
 }
 
 #[cfg(feature = "python")]
@@ -1779,14 +1882,17 @@ fn split_top_level_symbol(s: &str, sym: &str) -> Vec<String> {
     parts
 }
 
-fn eval_json_filter_operand(item: &Value, raw: &str) -> Option<Value> {
+fn eval_json_filter_operand_d(item: &Value, raw: &str, depth: usize) -> Option<Value> {
+    if depth > MAX_EXPR_DEPTH {
+        return None;
+    }
     let t = raw.trim();
     if t == "@" {
         return Some(item.clone());
     }
     if let Some(sub) = t.strip_prefix('@') {
         let toks = parse_json_path(sub).ok()?;
-        return eval_json_tokens(item, &toks);
+        return eval_json_tokens_d(item, &toks, depth + 1);
     }
     if let Some(lit) = unquote_literal(t) {
         return Some(Value::String(lit));
@@ -1802,6 +1908,9 @@ fn eval_json_filter_operand(item: &Value, raw: &str) -> Option<Value> {
     }
     if let Ok(i) = t.parse::<i64>() {
         return Some(Value::Number(i.into()));
+    }
+    if let Ok(u) = t.parse::<u64>() {
+        return Some(Value::Number(u.into()));
     }
     if let Ok(f) = t.parse::<f64>() {
         if let Some(n) = serde_json::Number::from_f64(f) {
@@ -1833,10 +1942,6 @@ fn json_numbers_equal(a: &Value, b: &Value) -> bool {
         return fa == fb;
     }
     a == b
-}
-
-fn eval_json_filter_expr(item: &Value, expr: &str) -> bool {
-    eval_json_filter_expr_d(item, expr, 0)
 }
 
 fn eval_json_filter_expr_d(item: &Value, expr: &str, depth: usize) -> bool {
@@ -1878,8 +1983,8 @@ fn eval_json_filter_expr_d(item: &Value, expr: &str, depth: usize) -> bool {
 
     for op in ["==", "!=", "<=", ">=", "=", "<", ">"] {
         if let Some(idx) = find_top_level_op(e, op) {
-            let lhs = eval_json_filter_operand(item, &e[..idx]);
-            let rhs = eval_json_filter_operand(item, &e[idx + op.len()..]);
+            let lhs = eval_json_filter_operand_d(item, &e[..idx], depth + 1);
+            let rhs = eval_json_filter_operand_d(item, &e[idx + op.len()..], depth + 1);
             return match (lhs, rhs) {
                 (Some(a), Some(b)) => match op {
                     "==" | "=" => json_numbers_equal(&a, &b),
@@ -1896,7 +2001,7 @@ fn eval_json_filter_expr_d(item: &Value, expr: &str, depth: usize) -> bool {
         }
     }
 
-    eval_json_filter_operand(item, e)
+    eval_json_filter_operand_d(item, e, depth + 1)
         .map(|v| json_val_truthy(&v))
         .unwrap_or(false)
 }
@@ -1906,39 +2011,40 @@ fn collect_recursive_key(
     key: &str,
     rest: &[JsonToken],
     out: &mut Vec<Value>,
-    depth: usize,
+    rec_depth: usize,
+    expr_depth: usize,
 ) {
-    if depth > 128 {
+    if rec_depth > 128 || expr_depth > MAX_EXPR_DEPTH {
         return;
     }
     match val {
         Value::Object(map) => {
             if key == "*" {
                 for child in map.values() {
-                    if let Some(sub) = eval_json_tokens(child, rest) {
+                    if let Some(sub) = eval_json_tokens_d(child, rest, expr_depth + 1) {
                         out.push(sub);
                     }
-                    collect_recursive_key(child, key, rest, out, depth + 1);
+                    collect_recursive_key(child, key, rest, out, rec_depth + 1, expr_depth);
                 }
             } else {
                 if let Some(target) = map.get(key) {
-                    if let Some(sub) = eval_json_tokens(target, rest) {
+                    if let Some(sub) = eval_json_tokens_d(target, rest, expr_depth + 1) {
                         out.push(sub);
                     }
                 }
                 for child in map.values() {
-                    collect_recursive_key(child, key, rest, out, depth + 1);
+                    collect_recursive_key(child, key, rest, out, rec_depth + 1, expr_depth);
                 }
             }
         }
         Value::Array(arr) => {
             for item in arr {
                 if key == "*" {
-                    if let Some(sub) = eval_json_tokens(item, rest) {
+                    if let Some(sub) = eval_json_tokens_d(item, rest, expr_depth + 1) {
                         out.push(sub);
                     }
                 }
-                collect_recursive_key(item, key, rest, out, depth + 1);
+                collect_recursive_key(item, key, rest, out, rec_depth + 1, expr_depth);
             }
         }
         _ => {}
@@ -1954,13 +2060,20 @@ fn resolve_slice_bound(bound: Option<isize>, len: usize, default_val: usize) -> 
 }
 
 fn eval_json_tokens(val: &Value, tokens: &[JsonToken]) -> Option<Value> {
+    eval_json_tokens_d(val, tokens, 0)
+}
+
+fn eval_json_tokens_d(val: &Value, tokens: &[JsonToken], depth: usize) -> Option<Value> {
+    if depth > MAX_EXPR_DEPTH {
+        return None;
+    }
     if tokens.is_empty() {
         return Some(val.clone());
     }
     let (first, rest) = (&tokens[0], &tokens[1..]);
     match first {
         JsonToken::Key(k) => match val {
-            Value::Object(map) => eval_json_tokens(map.get(k)?, rest),
+            Value::Object(map) => eval_json_tokens_d(map.get(k)?, rest, depth + 1),
             Value::Array(arr) => {
                 let idx = k.parse::<isize>().ok()?;
                 let resolved = if idx < 0 {
@@ -1968,13 +2081,13 @@ fn eval_json_tokens(val: &Value, tokens: &[JsonToken]) -> Option<Value> {
                 } else {
                     idx as usize
                 };
-                eval_json_tokens(arr.get(resolved)?, rest)
+                eval_json_tokens_d(arr.get(resolved)?, rest, depth + 1)
             }
             _ => None,
         },
         JsonToken::RecursiveKey(k) => {
             let mut collected = Vec::new();
-            collect_recursive_key(val, k, rest, &mut collected, 0);
+            collect_recursive_key(val, k, rest, &mut collected, 0, depth + 1);
             Some(Value::Array(collected))
         }
         JsonToken::Index(idx) => {
@@ -1986,7 +2099,7 @@ fn eval_json_tokens(val: &Value, tokens: &[JsonToken]) -> Option<Value> {
             } else {
                 *idx as usize
             };
-            eval_json_tokens(arr.get(resolved)?, rest)
+            eval_json_tokens_d(arr.get(resolved)?, rest, depth + 1)
         }
         JsonToken::Slice(start_opt, end_opt) => {
             let Value::Array(arr) = val else {
@@ -2003,7 +2116,7 @@ fn eval_json_tokens(val: &Value, tokens: &[JsonToken]) -> Option<Value> {
             }
             let mut collected = Vec::with_capacity(e - s);
             for item in &arr[s..e] {
-                if let Some(sub) = eval_json_tokens(item, rest) {
+                if let Some(sub) = eval_json_tokens_d(item, rest, depth + 1) {
                     collected.push(sub);
                 }
             }
@@ -2015,8 +2128,8 @@ fn eval_json_tokens(val: &Value, tokens: &[JsonToken]) -> Option<Value> {
             };
             let mut collected = Vec::new();
             for item in arr {
-                if eval_json_filter_expr(item, expr) {
-                    if let Some(sub) = eval_json_tokens(item, rest) {
+                if eval_json_filter_expr_d(item, expr, depth + 1) {
+                    if let Some(sub) = eval_json_tokens_d(item, rest, depth + 1) {
                         collected.push(sub);
                     }
                 }
@@ -2027,7 +2140,7 @@ fn eval_json_tokens(val: &Value, tokens: &[JsonToken]) -> Option<Value> {
             Value::Array(arr) => {
                 let mut collected = Vec::with_capacity(arr.len());
                 for item in arr {
-                    if let Some(sub) = eval_json_tokens(item, rest) {
+                    if let Some(sub) = eval_json_tokens_d(item, rest, depth + 1) {
                         collected.push(sub);
                     }
                 }
@@ -2036,7 +2149,7 @@ fn eval_json_tokens(val: &Value, tokens: &[JsonToken]) -> Option<Value> {
             Value::Object(map) => {
                 let mut collected = Vec::with_capacity(map.len());
                 for item in map.values() {
-                    if let Some(sub) = eval_json_tokens(item, rest) {
+                    if let Some(sub) = eval_json_tokens_d(item, rest, depth + 1) {
                         collected.push(sub);
                     }
                 }
@@ -2805,8 +2918,9 @@ pub fn is_xpath_query(q: &str) -> bool {
             b'[' => bracket += 1,
             b']' => bracket = (bracket - 1).max(0),
             _ if bracket == 0 => {
-                let tail = &q[i..];
-                if XPATH_AXES.iter().any(|axis| tail.starts_with(axis)) {
+                // Compare raw bytes to avoid panicking on multi-byte UTF-8 continuation indices.
+                let tail = &bytes[i..];
+                if XPATH_AXES.iter().any(|axis| tail.starts_with(axis.as_bytes())) {
                     return true;
                 }
             }
@@ -2920,5 +3034,61 @@ mod tests {
         assert_eq!(eval_json_tokens(&root, &t_min), None);
         let t_wild = parse_json_path("items..*").unwrap();
         assert!(eval_json_tokens(&root, &t_wild).is_some());
+    }
+
+    #[test]
+    fn test_second_pass_extraction_regressions() {
+        // 1. Multi-byte UTF-8 CSS queries must never panic in is_xpath_query
+        assert!(!is_xpath_query("div.café"));
+        assert!(!is_xpath_query("p:contains(Giá)"));
+        assert!(is_xpath_query("following-sibling::div.café"));
+
+        // 2. Per-node positional text() and axis traversal for text()
+        let html = r#"<html><body><div>First<span>x</span>Second</div><div>Third</div><p><b>Label:</b> value</p><a>No href</a><a href="">Empty</a><a href="/ok">Ok</a></body></html>"#;
+        let doc = Document::from(html);
+        let root_id = doc.tree.root().id;
+        let to_strs = |expr: &str| -> Vec<String> {
+            eval_xpath_branch(&doc.tree, root_id, expr)
+                .unwrap()
+                .into_iter()
+                .filter_map(|v| match v {
+                    XPathValue::Str(s) => Some(s),
+                    XPathValue::Node(_) => None,
+                })
+                .collect()
+        };
+        assert_eq!(
+            to_strs("//div/text()[1]"),
+            vec!["First".to_string(), "Third".to_string()]
+        );
+        assert_eq!(
+            to_strs("//b/following-sibling::text()"),
+            vec![" value".to_string()]
+        );
+
+        // 3. Missing @href comparisons follow XPath 1.0 §3.4 (empty node-set -> false)
+        assert_eq!(to_strs("//a[@href = '']/text()"), vec!["Empty".to_string()]);
+        assert_eq!(to_strs("//a[@href != 'foo']/text()"), vec!["Empty".to_string(), "Ok".to_string()]);
+
+        // 4. Deep recursion cycles capped cleanly without stack overflow
+        let nested_parens = format!("//a[{}1{}]", "(".repeat(90), ")".repeat(90));
+        assert!(eval_xpath_branch(&doc.tree, root_id, &nested_parens).is_ok());
+
+        let nested_pred = format!(
+            "//a{}",
+            "[self::a".repeat(80) + &"]".repeat(80)
+        );
+        assert!(eval_xpath_branch(&doc.tree, root_id, &nested_pred).is_ok());
+
+        // 5. JSONPath u64 > i64::MAX exact comparison (no f64 precision loss)
+        let big_json: Value = serde_json::from_str(
+            r#"{"rows":[{"id":18446744073709551614},{"id":18446744073709551615}]}"#,
+        )
+        .unwrap();
+        let t_u64 = parse_json_path("rows[?(@.id == 18446744073709551615)].id").unwrap();
+        assert_eq!(
+            eval_json_tokens(&big_json, &t_u64),
+            Some(serde_json::json!([18446744073709551615u64]))
+        );
     }
 }

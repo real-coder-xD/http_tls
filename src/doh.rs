@@ -211,7 +211,10 @@ impl DohResolver {
             return Ok(vec![ip]);
         }
         if clean == "localhost" {
-            return Ok(vec![IpAddr::from([127, 0, 0, 1])]);
+            return Ok(vec![
+                IpAddr::from([127, 0, 0, 1]),
+                IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+            ]);
         }
         {
             let guard = self.cache.lock().await;

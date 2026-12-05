@@ -28,7 +28,7 @@ import re
 import threading
 import time as _time
 from typing import Any, Callable, Coroutine, Dict, Iterable, List, Optional, Sequence, Tuple
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 
 DEFAULT_CLEARANCE_COOKIES: Tuple[str, ...] = (
@@ -145,14 +145,18 @@ def _proxy_has_auth(proxy: Optional[str]) -> bool:
 
 def _format_playwright_proxy(proxy: str) -> Dict[str, str]:
     parsed = urlparse(proxy)
-    scheme = parsed.scheme or "http"
+    scheme = (parsed.scheme or "http").lower()
+    if scheme == "socks5h":
+        scheme = "socks5"
     host = parsed.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
     port = f":{parsed.port}" if parsed.port else ""
     px: Dict[str, str] = {"server": f"{scheme}://{host}{port}"}
-    if parsed.username:
-        px["username"] = parsed.username
-    if parsed.password:
-        px["password"] = parsed.password
+    if parsed.username is not None:
+        px["username"] = unquote(parsed.username)
+    if parsed.password is not None:
+        px["password"] = unquote(parsed.password)
     return px
 
 
@@ -177,7 +181,8 @@ class _BackgroundLoopRunner:
                 loop = asyncio.new_event_loop()
                 asyncio.set_event_loop(loop)
                 loop_holder.append(loop)
-                ready.set()
+                # Signal readiness only once `run_forever()` has actually entered its loop.
+                loop.call_soon(ready.set)
                 loop.run_forever()
 
             t = threading.Thread(target=_worker, name="http_tls_solver_loop", daemon=True)
@@ -190,7 +195,21 @@ class _BackgroundLoopRunner:
     def run_sync(self, coro: Coroutine[Any, Any, Dict[str, Any]], timeout: Optional[float] = None) -> Dict[str, Any]:
         loop = self._ensure_loop()
         fut = asyncio.run_coroutine_threadsafe(coro, loop)
-        return fut.result(timeout=timeout)
+        try:
+            return fut.result(timeout=timeout)
+        except BaseException:
+            fut.cancel()
+            raise
+
+    async def run_async(self, coro: Coroutine[Any, Any, Any]) -> Any:
+        loop = self._ensure_loop()
+        try:
+            if asyncio.get_running_loop() is loop:
+                return await coro
+        except RuntimeError:
+            pass
+        fut = asyncio.run_coroutine_threadsafe(coro, loop)
+        return await asyncio.wrap_future(fut)
 
 
 _BG_RUNNER = _BackgroundLoopRunner()
@@ -362,16 +381,23 @@ def infer_impersonate_from_user_agent(ua: str) -> Optional[str]:
     if not ua:
         return None
     low = ua.lower()
-    is_mac = "macintosh" in low or "mac os x" in low
     is_android = "android" in low
     is_ipad = "ipad" in low
     is_ios = "iphone" in low or "ios" in low
+    is_mac = ("macintosh" in low or "mac os x" in low) and not is_ios and not is_ipad
+    is_linux = "linux" in low and not is_android
 
     m_edge = re.search(r"edg(?:a|ios)?/(\d+)", low)
     if m_edge:
         ver = int(m_edge.group(1))
         supported_edge = (101, 122, 127, 131, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148)
         best = min(supported_edge, key=lambda x: (abs(x - min(ver, 148)), -x))
+        if is_mac:
+            return f"edge_{best}_macos"
+        if is_linux:
+            return f"edge_{best}_linux"
+        if is_android:
+            return f"edge_{best}_android"
         return f"edge_{best}"
 
     m_opr = re.search(r"opr/(\d+)", low)
@@ -379,6 +405,10 @@ def infer_impersonate_from_user_agent(ua: str) -> Optional[str]:
         ver = int(m_opr.group(1))
         supported_opr = tuple(range(116, 132))
         best = min(supported_opr, key=lambda x: (abs(x - min(ver, 131)), -x))
+        if is_mac:
+            return f"opera_{best}_macos"
+        if is_linux:
+            return f"opera_{best}_linux"
         return f"opera_{best}"
 
     m_ff = re.search(r"firefox/(\d+)", low)
@@ -388,6 +418,10 @@ def infer_impersonate_from_user_agent(ua: str) -> Optional[str]:
             return "firefox_android_135"
         supported_ff = (109, 117, 128, 133, 135, 136, 139, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151)
         best = min(supported_ff, key=lambda x: (abs(x - min(ver, 151)), -x))
+        if is_mac:
+            return f"firefox_{best}_macos"
+        if is_linux:
+            return f"firefox_{best}_linux"
         return f"firefox_{best}"
 
     m_chr = re.search(r"(?:chrome|crios)/(\d+)", low)
@@ -401,8 +435,12 @@ def infer_impersonate_from_user_agent(ua: str) -> Optional[str]:
             146, 147, 148, 149,
         )
         best = min(supported_chr, key=lambda x: (abs(x - min(ver, 149)), -x))
+        if is_android:
+            return f"chrome_{best}_android"
         if is_mac:
             return f"chrome_{best}_macos"
+        if is_linux:
+            return f"chrome_{best}_linux"
         return f"chrome_{best}"
 
     m_saf = re.search(r"version/(\d+)(?:\.(\d+))?", low)
@@ -586,8 +624,14 @@ class BestDriverSolver:
         last_click = 0.0
         solved = False
         while _time.monotonic() < deadline:
-            cookies = await tab.get_cookies([url])
-            title = (await tab.title() or "").strip().lower()
+            try:
+                cookies = await tab.get_cookies([url])
+            except Exception:
+                cookies = []
+            try:
+                title = (await tab.title() or "").strip().lower()
+            except Exception:
+                title = ""
             if _has_clearance(cookies, self.wait_cookies) and not any(
                 m in title for m in _CHALLENGE_TITLE_MARKERS
             ):
@@ -599,7 +643,11 @@ class BestDriverSolver:
                 await _try_click_turnstile_best_driver(tab)
             await tab.sleep(0.5)
 
-        ch_info = await tab.evaluate(_CLIENT_HINTS_JS)
+        ch_info: Any = None
+        try:
+            ch_info = await tab.evaluate(_CLIENT_HINTS_JS)
+        except Exception:
+            ch_info = None
         ua_str: Optional[str] = None
         ch_headers: Dict[str, str] = {}
         if isinstance(ch_info, dict):
@@ -610,10 +658,16 @@ class BestDriverSolver:
             if isinstance(raw_hdrs, dict):
                 ch_headers = {str(k): str(v) for k, v in raw_hdrs.items() if v is not None}
         if not ua_str:
-            ua_eval = await tab.evaluate("navigator.userAgent")
-            ua_str = str(ua_eval) if ua_eval else None
+            try:
+                ua_eval = await tab.evaluate("navigator.userAgent")
+                ua_str = str(ua_eval) if ua_eval else None
+            except Exception:
+                ua_str = None
 
-        cookies = await tab.get_cookies([url])
+        try:
+            cookies = await tab.get_cookies([url])
+        except Exception:
+            pass
         inferred = infer_impersonate_from_user_agent(ua_str or "")
         return {
             "cookies": list(cookies),
@@ -705,23 +759,29 @@ class BestDriverSolver:
     async def asolve(self, url: str, resp: Any = None) -> Dict[str, Any]:
         """Asynchronously solve a JS/WAF challenge with per-(domain, proxy) Singleflight coalescing."""
         eff_proxy = _resolve_effective_proxy(self.proxy, resp)
+
+        async def _run_uncached() -> Dict[str, Any]:
+            if self.keep_warm:
+                # Route all warm browser operations onto `_BG_RUNNER`'s single persistent loop so
+                # `self._warm_lock` and CDP browser tasks never cross closed or foreign event loops.
+                return await _BG_RUNNER.run_async(self._asolve_uncached(url, eff_proxy))
+            return await self._asolve_uncached(url, eff_proxy)
+
         return await _SINGLEFLIGHT.execute_async(
             url=url,
             proxy=eff_proxy,
             ttl=self.cache_ttl,
             timeout=self.timeout,
-            coro_fn=lambda: self._asolve_uncached(url, eff_proxy),
+            coro_fn=_run_uncached,
         )
 
     def __call__(self, url: str, resp: Any = None) -> Dict[str, Any]:
         """Synchronously solve a JS/WAF challenge, safe even inside a running asyncio event loop."""
         if self.keep_warm:
-            # Warm browsers bind to the loop that spawned them; always use the persistent background loop.
             return _BG_RUNNER.run_sync(self.asolve(url, resp), timeout=self.timeout + 15.0)
         return run_coroutine_sync(self.asolve(url, resp), timeout=self.timeout + 15.0)
 
-    async def aclose(self) -> None:
-        """Close all warm browser instances when `keep_warm=True` was used."""
+    async def _aclose_on_owner_loop(self) -> None:
         if self._warm_lock is not None:
             async with self._warm_lock:
                 browsers = list(self._warm_browsers.values())
@@ -735,6 +795,13 @@ class BestDriverSolver:
             except Exception:
                 pass
 
+    async def aclose(self) -> None:
+        """Close all warm browser instances when `keep_warm=True` was used."""
+        if self.keep_warm:
+            await _BG_RUNNER.run_async(self._aclose_on_owner_loop())
+        else:
+            await self._aclose_on_owner_loop()
+
     def close(self) -> None:
         if self._warm_browsers:
             if self.keep_warm:
@@ -743,7 +810,7 @@ class BestDriverSolver:
                 run_coroutine_sync(self._close_coro(), timeout=10.0)
 
     async def _close_coro(self) -> Dict[str, Any]:
-        await self.aclose()
+        await self._aclose_on_owner_loop()
         return {}
 
     def __enter__(self) -> "BestDriverSolver":
@@ -809,8 +876,14 @@ class PlaywrightSolver:
             last_click = 0.0
             solved = False
             while _time.monotonic() < deadline:
-                cookies = ctx.cookies([url])
-                title = (page.title() or "").strip().lower()
+                try:
+                    cookies = ctx.cookies([url])
+                except Exception:
+                    cookies = []
+                try:
+                    title = (page.title() or "").strip().lower()
+                except Exception:
+                    title = ""
                 if _has_clearance(cookies, self.wait_cookies) and not any(
                     m in title for m in _CHALLENGE_TITLE_MARKERS
                 ):
@@ -822,7 +895,11 @@ class PlaywrightSolver:
                     _try_click_turnstile_playwright(page)
                 page.wait_for_timeout(500)
 
-            ch_info = page.evaluate(_CLIENT_HINTS_JS)
+            ch_info: Any = None
+            try:
+                ch_info = page.evaluate(_CLIENT_HINTS_JS)
+            except Exception:
+                ch_info = None
             ua_str: Optional[str] = None
             ch_headers: Dict[str, str] = {}
             if isinstance(ch_info, dict):
@@ -833,10 +910,16 @@ class PlaywrightSolver:
                 if isinstance(raw_hdrs, dict):
                     ch_headers = {str(k): str(v) for k, v in raw_hdrs.items() if v is not None}
             if not ua_str:
-                ua_eval = page.evaluate("() => navigator.userAgent")
-                ua_str = str(ua_eval) if ua_eval else None
+                try:
+                    ua_eval = page.evaluate("() => navigator.userAgent")
+                    ua_str = str(ua_eval) if ua_eval else None
+                except Exception:
+                    ua_str = None
 
-            cookies = ctx.cookies([url])
+            try:
+                cookies = ctx.cookies([url])
+            except Exception:
+                pass
             return {
                 "cookies": list(cookies),
                 "user_agent": ua_str,

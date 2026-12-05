@@ -37,14 +37,14 @@ def _body(resp: Any, limit: int = 32768) -> str:
 
 def detect(resp: Any) -> Optional[str]:
     """Return the provider name if `resp` is a browser-check interstitial, else None."""
-    headers = resp.headers
+    headers = {str(k).lower(): str(v) for k, v in resp.headers.items()}
     status = int(resp.status_code)
-    server = str(headers.get("server", "")).lower()
+    server = headers.get("server", "").lower()
 
     # Explicit signals first: these headers are only sent on challenge pages.
-    if str(headers.get("cf-mitigated", "")).lower() == "challenge":
+    if headers.get("cf-mitigated", "").lower() == "challenge":
         return "cloudflare"
-    if str(headers.get("x-vercel-mitigated", "")).lower() == "challenge":
+    if headers.get("x-vercel-mitigated", "").lower() == "challenge":
         return "vercel"
 
     if status not in _CHALLENGE_STATUSES and status != 200:

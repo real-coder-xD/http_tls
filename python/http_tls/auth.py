@@ -193,11 +193,14 @@ class DigestAuth(AuthBase):
                 ha2 = h(f"{method.upper()}:{uri}")
             response = h(f"{ha1}:{nonce}:{nc_hex}:{cnonce}:{qop}:{ha2}")
 
+        def _q(val: str) -> str:
+            return val.replace("\\", "\\\\").replace('"', '\\"')
+
         parts = [
-            f'username="{self.username}"',
-            f'realm="{realm}"',
-            f'nonce="{nonce}"',
-            f'uri="{uri}"',
+            f'username="{_q(self.username)}"',
+            f'realm="{_q(realm)}"',
+            f'nonce="{_q(nonce)}"',
+            f'uri="{_q(uri)}"',
             f'response="{response}"',
         ]
         if alg_raw:
@@ -207,6 +210,6 @@ class DigestAuth(AuthBase):
             parts.append(f"nc={nc_hex}")
             parts.append(f'cnonce="{cnonce}"')
         if opaque is not None:
-            parts.append(f'opaque="{opaque}"')
+            parts.append(f'opaque="{_q(opaque)}"')
 
         return "Digest " + ", ".join(parts)

@@ -160,13 +160,40 @@ impl Socks5UdpSocket {
                 format!("No addresses resolved for SOCKS5 proxy '{}:{}'", cfg.host, cfg.port),
             ));
         }
-        // Prefer IPv4 if available to match standard loopback/proxy listeners
-        addrs.sort_by_key(|a| a.is_ipv6());
+        // Prefer matching `local_address` family when provided; otherwise IPv4 first.
+        if let Some(ip) = local_address {
+            let want_v6 = ip.is_ipv6();
+            addrs.retain(|a| a.is_ipv6() == want_v6);
+            if addrs.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    format!(
+                        "No matching {} address resolved for SOCKS5 proxy '{}:{}'",
+                        if want_v6 { "IPv6" } else { "IPv4" },
+                        cfg.host,
+                        cfg.port
+                    ),
+                ));
+            }
+        } else {
+            addrs.sort_by_key(|a| a.is_ipv6());
+        }
 
         let mut last_err: Option<io::Error> = None;
         let mut tcp_opt: Option<TcpStream> = None;
         for sa in addrs {
-            match TcpStream::connect(sa).await {
+            let conn_res = if let Some(ip) = local_address {
+                let sock = if sa.is_ipv6() {
+                    tokio::net::TcpSocket::new_v6()?
+                } else {
+                    tokio::net::TcpSocket::new_v4()?
+                };
+                sock.bind(SocketAddr::new(ip, 0))?;
+                sock.connect(sa).await
+            } else {
+                TcpStream::connect(sa).await
+            };
+            match conn_res {
                 Ok(s) => {
                     tcp_opt = Some(s);
                     break;
@@ -309,7 +336,7 @@ impl Socks5UdpSocket {
                 let mut dom = vec![0u8; len_buf[0] as usize];
                 tcp.read_exact(&mut dom).await?;
                 let dom_s = String::from_utf8_lossy(&dom).into_owned();
-                let resolved = lookup_host(format!("{dom_s}:0"))
+                let resolved = lookup_host((dom_s.as_str(), 0u16))
                     .await?
                     .next()
                     .ok_or_else(|| {
@@ -421,10 +448,17 @@ fn encode_socks5_udp_packet(dst: SocketAddr, payload: &[u8], out: &mut Vec<u8>) 
             out.extend_from_slice(&v4.port().to_be_bytes());
         }
         SocketAddr::V6(v6) => {
-            out.reserve(22 + payload.len());
-            out.extend_from_slice(&[0x00, 0x00, 0x00, ATYP_IPV6]);
-            out.extend_from_slice(&v6.ip().octets());
-            out.extend_from_slice(&v6.port().to_be_bytes());
+            if let Some(mapped_v4) = v6.ip().to_ipv4_mapped() {
+                out.reserve(10 + payload.len());
+                out.extend_from_slice(&[0x00, 0x00, 0x00, ATYP_IPV4]);
+                out.extend_from_slice(&mapped_v4.octets());
+                out.extend_from_slice(&v6.port().to_be_bytes());
+            } else {
+                out.reserve(22 + payload.len());
+                out.extend_from_slice(&[0x00, 0x00, 0x00, ATYP_IPV6]);
+                out.extend_from_slice(&v6.ip().octets());
+                out.extend_from_slice(&v6.port().to_be_bytes());
+            }
         }
     }
     out.extend_from_slice(payload);
@@ -488,8 +522,19 @@ impl AsyncUdpSocket for Socks5UdpSocket {
                     let dst_buf = &mut bufs[0];
                     let copy_len = payload.len().min(dst_buf.len());
                     dst_buf[..copy_len].copy_from_slice(&payload[..copy_len]);
+                    // Always expose IPv6-normalized addresses to Quinn (`local_addr` returns IPv6),
+                    // enabling both IPv4 targets over IPv6 proxies and IPv6 targets over IPv4 proxies.
+                    let quinn_addr = match src_addr {
+                        SocketAddr::V4(v4) => SocketAddr::V6(std::net::SocketAddrV6::new(
+                            v4.ip().to_ipv6_mapped(),
+                            v4.port(),
+                            0,
+                            0,
+                        )),
+                        SocketAddr::V6(v6) => SocketAddr::V6(v6),
+                    };
                     meta[0] = RecvMeta {
-                        addr: src_addr,
+                        addr: quinn_addr,
                         len: copy_len,
                         stride: copy_len,
                         ecn: None,
@@ -502,7 +547,16 @@ impl AsyncUdpSocket for Socks5UdpSocket {
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.udp.local_addr()
+        let sa = self.udp.local_addr()?;
+        Ok(match sa {
+            SocketAddr::V4(v4) => SocketAddr::V6(std::net::SocketAddrV6::new(
+                v4.ip().to_ipv6_mapped(),
+                v4.port(),
+                0,
+                0,
+            )),
+            SocketAddr::V6(v6) => SocketAddr::V6(v6),
+        })
     }
 
     fn max_transmit_segments(&self) -> usize {

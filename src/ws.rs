@@ -110,6 +110,42 @@ async fn recv_next_ws(
     }
 }
 
+async fn send_ws_msg(
+    sink: WsSink,
+    cancel: Arc<Notify>,
+    cancelled: Arc<AtomicBool>,
+    msg: Message,
+) -> PyResult<()> {
+    let notified = cancel.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    if cancelled.load(Ordering::Acquire) {
+        return Err(PyRuntimeError::new_err("[request] WebSocket closed"));
+    }
+    let mut guard = tokio::select! {
+        biased;
+        _ = &mut notified => {
+            return Err(PyRuntimeError::new_err("[request] WebSocket closed"));
+        }
+        g = sink.lock() => g,
+    };
+    if cancelled.load(Ordering::Acquire) {
+        guard.take();
+        return Err(PyRuntimeError::new_err("[request] WebSocket closed"));
+    }
+    let ws = guard
+        .as_mut()
+        .ok_or_else(|| PyRuntimeError::new_err("[request] WebSocket closed"))?;
+    tokio::select! {
+        biased;
+        _ = &mut notified => {
+            guard.take();
+            Err(PyRuntimeError::new_err("[request] WebSocket closed"))
+        }
+        res = ws.send(msg) => res.map_err(net_err),
+    }
+}
+
 async fn close_ws_sink(
     sink: WsSink,
     stream: WsStream,
@@ -123,70 +159,57 @@ async fn close_ws_sink(
     if let Ok(mut sg) = stream.try_lock() {
         sg.take();
     }
-    if let Some(mut s) = sink.lock().await.take() {
-        let frame = CloseFrame {
-            code: CloseCode::from(code),
-            reason: reason.into(),
-        };
-        let _ = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            async {
-                let _ = s.send(Message::close(frame)).await;
-                let _ = s.close().await;
-            },
-        )
-        .await;
-    }
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        if let Some(mut s) = sink.lock().await.take() {
+            let frame = CloseFrame {
+                code: CloseCode::from(code),
+                reason: reason.into(),
+            };
+            let _ = s.send(Message::close(frame)).await;
+            let _ = s.close().await;
+        }
+    })
+    .await;
 }
 
 #[pymethods]
 impl NativeWebSocket {
     pub fn send_text(&self, py: Python<'_>, text: String) -> PyResult<()> {
         let sink = Arc::clone(&self.sink);
+        let cancel = Arc::clone(&self.cancel);
+        let cancelled = Arc::clone(&self.cancelled);
         py.allow_threads(move || {
-            runtime().block_on(async move {
-                let mut guard = sink.lock().await;
-                let ws = guard
-                    .as_mut()
-                    .ok_or_else(|| PyRuntimeError::new_err("[request] WebSocket closed"))?;
-                ws.send(Message::text(text)).await.map_err(net_err)
-            })
+            runtime().block_on(send_ws_msg(sink, cancel, cancelled, Message::text(text)))
         })
     }
 
     pub fn asend_text<'py>(&self, py: Python<'py>, text: String) -> PyResult<Bound<'py, PyAny>> {
         let sink = Arc::clone(&self.sink);
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let mut guard = sink.lock().await;
-            let ws = guard
-                .as_mut()
-                .ok_or_else(|| PyRuntimeError::new_err("[request] WebSocket closed"))?;
-            ws.send(Message::text(text)).await.map_err(net_err)
-        })
+        let cancel = Arc::clone(&self.cancel);
+        let cancelled = Arc::clone(&self.cancelled);
+        pyo3_async_runtimes::tokio::future_into_py(
+            py,
+            send_ws_msg(sink, cancel, cancelled, Message::text(text)),
+        )
     }
 
     pub fn send_bytes(&self, py: Python<'_>, data: Vec<u8>) -> PyResult<()> {
         let sink = Arc::clone(&self.sink);
+        let cancel = Arc::clone(&self.cancel);
+        let cancelled = Arc::clone(&self.cancelled);
         py.allow_threads(move || {
-            runtime().block_on(async move {
-                let mut guard = sink.lock().await;
-                let ws = guard
-                    .as_mut()
-                    .ok_or_else(|| PyRuntimeError::new_err("[request] WebSocket closed"))?;
-                ws.send(Message::binary(data)).await.map_err(net_err)
-            })
+            runtime().block_on(send_ws_msg(sink, cancel, cancelled, Message::binary(data)))
         })
     }
 
     pub fn asend_bytes<'py>(&self, py: Python<'py>, data: Vec<u8>) -> PyResult<Bound<'py, PyAny>> {
         let sink = Arc::clone(&self.sink);
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let mut guard = sink.lock().await;
-            let ws = guard
-                .as_mut()
-                .ok_or_else(|| PyRuntimeError::new_err("[request] WebSocket closed"))?;
-            ws.send(Message::binary(data)).await.map_err(net_err)
-        })
+        let cancel = Arc::clone(&self.cancel);
+        let cancelled = Arc::clone(&self.cancelled);
+        pyo3_async_runtimes::tokio::future_into_py(
+            py,
+            send_ws_msg(sink, cancel, cancelled, Message::binary(data)),
+        )
     }
 
     pub fn recv(&self, py: Python<'_>) -> PyResult<Option<(String, Py<PyBytes>)>> {

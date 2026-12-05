@@ -67,7 +67,7 @@ except ImportError:
     JsonDocument = Any  # type: ignore[misc, assignment]
     _RustSession = None
     _NativeWebSocket = None
-    __version__ = "1.4.1"
+    __version__ = "1.4.2"
     _rust_parse_html = None
     _rust_parse_json = None
     _rust_extract_re = None
@@ -515,11 +515,31 @@ def parse_ja3_to_tls_options(ja3: str) -> Dict[str, Any]:
     return opts
 
 
-def _extract_proxy(proxy: Optional[str], proxies: Optional[Dict[str, str]]) -> Optional[str]:
+def _extract_proxy(
+    proxy: Optional[str],
+    proxies: Optional[Dict[str, str]],
+    url: Optional[str] = None,
+) -> Optional[str]:
     if proxy:
         return proxy
     if proxies:
-        return proxies.get("all") or proxies.get("https") or proxies.get("http")
+        if url:
+            scheme = (urlparse(url).scheme or "").lower()
+            if scheme:
+                return (
+                    proxies.get(scheme)
+                    or proxies.get(f"{scheme}://")
+                    or proxies.get("all")
+                    or proxies.get("all://")
+                )
+        return (
+            proxies.get("all")
+            or proxies.get("all://")
+            or proxies.get("https")
+            or proxies.get("https://")
+            or proxies.get("http")
+            or proxies.get("http://")
+        )
     return None
 
 
@@ -1117,12 +1137,14 @@ class Response:
             if hold_cr:
                 text = text[:-1]
             lines = text.splitlines()
+            lines_ke = text.splitlines(keepends=True)
+            ended_with_break = bool(lines) and lines_ke[-1] != lines[-1]
             if hold_cr:
-                if lines and text and not text.endswith(("\n", "\r")):
+                if lines and not ended_with_break:
                     pending = lines.pop() + "\r"
                 else:
                     pending = "\r"
-            elif lines and text and not text.endswith(("\n", "\r")):
+            elif lines and not ended_with_break:
                 pending = lines.pop()
             else:
                 pending = ""
@@ -1149,7 +1171,6 @@ class Response:
     ) -> Iterator[Any]:
         pending: Any = None
         cr: Any = "\r" if decode_unicode else b"\r"
-        crlf: Any = ("\n", "\r") if decode_unicode else (b"\n", b"\r")
         for chunk in self.iter_content(chunk_size=chunk_size, decode_unicode=decode_unicode):
             if pending is not None:
                 chunk = pending + chunk
@@ -1165,12 +1186,14 @@ class Response:
                 if hold_cr:
                     chunk = chunk[:-1]
                 lines = chunk.splitlines()
+                lines_ke = chunk.splitlines(keepends=True)
+                ended_with_break = bool(lines) and lines_ke[-1] != lines[-1]
                 if hold_cr:
-                    if lines and chunk and not chunk.endswith(crlf):
+                    if lines and not ended_with_break:
                         pending = lines.pop() + cr
                     else:
                         pending = cr
-                elif lines and chunk and not chunk.endswith(crlf):
+                elif lines and not ended_with_break:
                     pending = lines.pop()
                 else:
                     pending = None
@@ -1265,8 +1288,10 @@ class Response:
     async def atext(self) -> str:
         """Asynchronously read and decode response text (curl_cffi compatible)."""
         raw = await self.aread()
-        if self._text is None:
-            self._text = raw.decode(self.encoding or "utf-8", errors="replace")
+        eff_enc = self._encoding or "utf-8"
+        if self._text is None or self._text_encoding != eff_enc:
+            self._text = raw.decode(eff_enc, errors="replace")
+            self._text_encoding = eff_enc
         return self._text
 
     def iter_bytes(self, chunk_size: Optional[int] = None) -> Iterator[bytes]:
@@ -1352,10 +1377,39 @@ class Response:
                 continue
             url_val, _, rest = seg[1:].partition(">")
             entry: Dict[str, str] = {"url": url_val.strip()}
-            for param in rest.split(";"):
+            # Split `;` parameters outside double quotes (supports `type="text/html; charset=utf-8"`).
+            params_list: List[str] = []
+            pbuf: List[str] = []
+            p_quote = False
+            p_esc = False
+            for ch in rest:
+                if p_quote:
+                    pbuf.append(ch)
+                    if p_esc:
+                        p_esc = False
+                    elif ch == "\\":
+                        p_esc = True
+                    elif ch == '"':
+                        p_quote = False
+                elif ch == '"':
+                    p_quote = True
+                    pbuf.append(ch)
+                elif ch == ";":
+                    params_list.append("".join(pbuf))
+                    pbuf = []
+                else:
+                    pbuf.append(ch)
+            if pbuf:
+                params_list.append("".join(pbuf))
+            for param in params_list:
                 if "=" in param:
                     k, _, v = param.partition("=")
-                    entry[k.strip().lower()] = v.strip().strip('"').strip("'")
+                    val = v.strip()
+                    if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
+                        val = re.sub(r"\\(.)", r"\1", val[1:-1])
+                    else:
+                        val = val.strip("'")
+                    entry[k.strip().lower()] = val
             key = entry.get("rel") or entry["url"]
             out[key] = entry
         return out
@@ -1393,7 +1447,9 @@ class Response:
                             ma_val = int(pv.strip().strip('"'))
                         except ValueError:
                             pass
-            entries[p_clean] = (a_clean, ma_val)
+            # RFC 7838 §3: earlier entries have higher priority; don't let lower-priority duplicates overwrite them.
+            if p_clean not in entries:
+                entries[p_clean] = (a_clean, ma_val)
         return False, entries
 
     @property

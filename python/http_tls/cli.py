@@ -124,7 +124,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.find is not None:
             print(_format_value(resp.find(args.find)))
         elif args.find_all is not None:
-            print(_format_value([str(x) if not isinstance(x, (str, int, float, bool, dict, list)) else x for x in resp.find_all(args.find_all)]))
+            print(_format_value([str(x) if x is not None and not isinstance(x, (str, int, float, bool, dict, list)) else x for x in resp.find_all(args.find_all)]))
         elif args.css is not None:
             print(_format_value([str(x) if not isinstance(x, str) else x for x in resp.css(args.css)]))
         elif args.xpath is not None:

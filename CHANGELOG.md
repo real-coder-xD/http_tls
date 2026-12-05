@@ -2,6 +2,21 @@
 
 All notable changes to `http_tls` are documented in this file.
 
+## [1.4.2] - 2026-12-05
+
+### Second-Pass Adversarial Hardening & Bugfix Release (49 Fixes Across Rust, FFI & Python)
+- **QUIC / HTTP/3, BoringSSL, SOCKS5 UDP, DoH & WebSockets (`src/quic_boring.rs`, `src/h3_transport.rs`, `src/tcp_ech.rs`, `src/socks5_udp.rs`, `src/doh.rs`, `src/ws.rs`):**
+  - Cleared BoringSSL thread error queues on failure paths (`decrypt`, `is_valid_retry`, `export_keying_material`, `BoringQuicClientConfig::new`); pinned custom `ca_bundle` exclusively to supplied certificates with zero-cert validation; enforced fail-closed ECH configuration on both HTTP/3 and TCP ECH (refusing cleartext SNI downgrade).
+  - Replaced silent H3 pool drop on LRU eviction / `GOAWAY` errors with `evict_and_drain` (5s bounded drain + driver abort + endpoint close), eliminating Tokio task, UDP socket, and SOCKS5 TCP FD leaks; recomputed TLS 1.3 `ticket_key` after ECH key rotation; added stacked `Content-Encoding`, 1-byte chunk RFC 1950 zlib header buffering, and 256 MiB decompression cap to `H3StreamDecoder`; filtered `resolve_entries` by `local_address` IP family.
+  - Enabled cross-family IPv4/IPv6 SOCKS5 UDP relay via IPv4-mapped IPv6 normalization, bound SOCKS5 control TCP sockets to `local_address`, returned both `127.0.0.1` and `::1` for `localhost` DoH lookups, and made WebSocket `send_*` + `close_ws_sink` cancellation-aware under TCP backpressure.
+- **Rust Core, C-ABI FFI, Extraction Engine, Options & Presets (`src/lib.rs`, `src/ffi.rs`, `src/extract.rs`, `src/options.rs`, `src/presets.rs`):**
+  - Fixed multi-byte UTF-8 char-boundary panic in `is_xpath_query`, closed all recursion cycles bypassing `MAX_EXPR_DEPTH`, implemented per-node positional `text()`/`@attr` predicates and full axis traversal for `text()`, aligned empty node-set `=`/`!=` comparisons with XPath 1.0 §3.4, and preserved exact `u64 > i64::MAX` JSONPath comparisons.
+  - Kept owning `Arc<NativeSession>` alive in C-ABI `StreamHandle` so one-shot `capi_stream_open` HTTP/3 streams do not prematurely tear down `H3Pool`; added `"verify_ssl"` FFI alias; fixed `set_cookie_core` & `capi_set_cookies` `:port` stripping, IPv6 detection, and `Secure` cookie overwrites; keyed `ech_doh_clients` by `(proxy, local_address)` and enabled cross-host redirect ECH lookups; rejected `http3_only=True` with `http3=False` and explicit `ech_config_list` downgrades.
+  - Filtered explicit `null`/`None` fields and validated RFC 9113 HTTP/2 bounds (`max_frame_size`, odd 31-bit `initial_stream_id`, 31-bit `StreamId`) identically across JSON/FFI and PyO3 option parsers; fixed 32-bit overflow in `chromium_sec_ch_ua`.
+- **Python Layer, Solvers & CI (`python/http_tls/`, `.github/workflows/release.yml`):**
+  - Preserved `Limits(max_keepalive_connections=0)`, scoped `Alt-Svc` cache by `(host, port)` and ignored non-HTTPS origins, prevented trivial `document.cookie` probes on WAF pages from bypassing external solvers while forwarding `eff_proxy` to FlareSolverr, attached `resp.proxy` in `Session.gather()`, fixed `DigestAuth` 401 retries (`params`, `#fragment`, quoted-string escaping, `auth-int` dict bodies), brought `curl_cffi` into `AsyncSession.request` retry/auth/challenge handling, and hardened `MockTransport` cookie domain/path scoping + DigestAuth/challenge flows.
+  - Made `_extract_proxy` URL-scheme aware, preserved Unicode line separators across chunk boundaries in `iter_lines()`/`aiter_lines()`, fixed `Response.atext()` encoding caching, quote-aware `Response.links` parsing, and duplicate `Alt-Svc` priority ordering; fixed `_format_playwright_proxy` (`socks5h`, bracketed IPv6, percent-decoded auth), persistent `_BG_RUNNER` loop affinity in `BestDriverSolver(keep_warm=True)`, transient redirect navigation resilience, platform suffixes in `infer_impersonate_from_user_agent`, case-insensitive dict handling in `challenge.detect`, and `null` preservation in `cli --find-all`.
+
 ## [1.4.1] - 2026-12-05
 
 ### Full-Stack Bugfix & Hardening Audit (Rust Core, BoringSSL FFI, Extraction Engine & Python Layer)
