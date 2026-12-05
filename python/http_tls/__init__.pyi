@@ -561,6 +561,25 @@ class Session:
     alt_svc_cache: Dict[str, Dict[str, str]]
     har_entries: List[Dict[str, Any]]
     event_hooks: Dict[str, List[Callable[..., Any]]]
+    allow_redirects: bool
+    auth: Optional[AuthBase]
+    auto_referer: bool
+    cert: Optional[Union[str, Tuple[str, str]]]
+    engine: str
+    fetch_mode: Optional[str]
+    flare_solverr_url: Optional[str]
+    keylog_file: Optional[str]
+    max_redirects: int
+    record_har: bool
+    retries: int
+    retry_backoff: float
+    retry_on_challenge: bool
+    retry_statuses: Any
+    rotate_impersonate: bool
+    solver: Optional[Callable[..., Any]]
+    system_dns: bool
+    transport: Optional[MockTransport]
+    verify: Union[bool, str]
     mode: str
     _session: Any
 

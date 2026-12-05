@@ -22,6 +22,12 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install http-tls pytest cryptography certifi
 
+      - name: Align test suite with published PyPI version
+        run: |
+          VER=$(python -c "import http_tls; print(http_tls.__version__)")
+          git fetch --tags --depth=1 origin "refs/tags/v${VER}:refs/tags/v${VER}" || true
+          git checkout "v${VER}" || true
+
       - name: Run full test suite & JA4 fingerprint parity check
         run: |
           python -m pytest -v tests/

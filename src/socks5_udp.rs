@@ -336,15 +336,25 @@ impl Socks5UdpSocket {
                 let mut dom = vec![0u8; len_buf[0] as usize];
                 tcp.read_exact(&mut dom).await?;
                 let dom_s = String::from_utf8_lossy(&dom).into_owned();
-                let resolved = lookup_host((dom_s.as_str(), 0u16))
+                let mut resolved_addrs: Vec<SocketAddr> = lookup_host((dom_s.as_str(), 0u16))
                     .await?
-                    .next()
-                    .ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::AddrNotAvailable,
-                            format!("Failed to resolve SOCKS5 relay host '{dom_s}'"),
-                        )
-                    })?;
+                    .collect();
+                // Prefer local_address family when set, otherwise prefer IPv4 before IPv6.
+                let picked = if let Some(loc_ip) = local_address {
+                    resolved_addrs
+                        .iter()
+                        .find(|a| a.is_ipv6() == loc_ip.is_ipv6())
+                        .copied()
+                } else {
+                    resolved_addrs.sort_by_key(|a| a.is_ipv6() != proxy_peer_ip.is_ipv6());
+                    resolved_addrs.first().copied()
+                };
+                let resolved = picked.ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::AddrNotAvailable,
+                        format!("Failed to resolve matching-family SOCKS5 relay host '{dom_s}'"),
+                    )
+                })?;
                 resolved.ip()
             }
             other => {
@@ -375,7 +385,15 @@ impl Socks5UdpSocket {
 
         let bind_sa = match local_address {
             Some(ip) if ip.is_ipv6() == relay_addr.is_ipv6() => SocketAddr::new(ip, 0),
-            _ => {
+            Some(ip) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    format!(
+                        "local_address '{ip}' IP family does not match SOCKS5 UDP relay '{relay_addr}'"
+                    ),
+                ));
+            }
+            None => {
                 if relay_addr.is_ipv6() {
                     SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
                 } else {

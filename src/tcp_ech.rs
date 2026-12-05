@@ -93,6 +93,8 @@ unsafe extern "C" fn tcp_new_session_cb(
                 guard.clear();
             }
             guard.insert(target.key.clone(), bytes);
+        } else {
+            ffi::ERR_clear_error();
         }
     }
     // Return 0 so BoringSSL retains ownership and frees `session`.
@@ -263,10 +265,10 @@ pub(crate) fn apply_h2_fingerprint(
             b.max_concurrent_streams(v);
         }
         if let Some(v) = cfg.initial_window_size {
-            b.initial_window_size(v);
+            b.initial_window_size(v.min(0x7fff_ffff));
         }
         if let Some(v) = cfg.initial_connection_window_size {
-            b.initial_connection_window_size(v);
+            b.initial_connection_window_size(v.min(0x7fff_ffff));
         }
         if let Some(v) = cfg.max_frame_size {
             b.max_frame_size(v.clamp(16_384, 16_777_215));
@@ -1154,7 +1156,8 @@ pub async fn execute_tcp_ech_request(
                 doh_resolver.as_ref(),
                 doh_client.as_ref(),
             )
-            .await?;
+            .await
+            .map_err(|e| if hop > 0 { format!("[redirect_hop] {e}") } else { e })?;
 
             let is_redir = matches!(open.status_code, 301 | 302 | 303 | 307 | 308);
             if spec.allow_redirects && is_redir {
@@ -1263,7 +1266,8 @@ pub async fn execute_tcp_ech_stream(
                 doh_resolver.as_ref(),
                 doh_client.as_ref(),
             )
-            .await?;
+            .await
+            .map_err(|e| if hop > 0 { format!("[redirect_hop] {e}") } else { e })?;
 
             let is_redir = matches!(open.status_code, 301 | 302 | 303 | 307 | 308);
             if spec.allow_redirects && is_redir {
@@ -1345,11 +1349,15 @@ pub async fn execute_tcp_ech_stream(
                                 }
                             }
                             Ok(None) => {
-                                let finished = dec_opt.take().map(|d| d.finish()).unwrap_or_default();
-                                if !finished.is_empty() {
-                                    return Some((Ok(finished), (recv, None, conn_guard, rt)));
+                                match dec_opt.take().map(|d| d.finish()) {
+                                    Some(Ok(finished)) if !finished.is_empty() => {
+                                        return Some((Ok(finished), (recv, None, conn_guard, rt)));
+                                    }
+                                    Some(Err(e)) => {
+                                        return Some((Err(e), (recv, None, conn_guard, rt)));
+                                    }
+                                    _ => return None,
                                 }
-                                return None;
                             }
                             Ok(Some(Err(e))) => {
                                 dec_opt.take();

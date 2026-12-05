@@ -32,6 +32,7 @@ from http_tls.exceptions import (
     ConnectTimeout,
     ConnectionError,
     HTTPError,
+    InvalidURL,
     ReadTimeout,
     RequestException,
     SSLError,
@@ -67,7 +68,7 @@ except ImportError:
     JsonDocument = Any  # type: ignore[misc, assignment]
     _RustSession = None
     _NativeWebSocket = None
-    __version__ = "1.4.2"
+    __version__ = "1.4.3"
     _rust_parse_html = None
     _rust_parse_json = None
     _rust_extract_re = None
@@ -191,7 +192,9 @@ class BrowserType(str, Enum):
 
 
 STABLE_PRESETS: Tuple[str, ...] = tuple(
-    _rust_presets() or [b.value for b in BrowserType if b.value not in ("random", "weighted_random")]
+    p
+    for p in (_rust_presets() or [b.value for b in BrowserType])
+    if p not in ("random", "weighted_random")
 )
 
 
@@ -526,12 +529,18 @@ def _extract_proxy(
         if url:
             scheme = (urlparse(url).scheme or "").lower()
             if scheme:
-                return (
-                    proxies.get(scheme)
-                    or proxies.get(f"{scheme}://")
-                    or proxies.get("all")
-                    or proxies.get("all://")
-                )
+                direct = proxies.get(scheme) or proxies.get(f"{scheme}://")
+                if direct:
+                    return direct
+                if scheme == "ws":
+                    fb = proxies.get("http") or proxies.get("http://")
+                    if fb:
+                        return fb
+                elif scheme == "wss":
+                    fb = proxies.get("https") or proxies.get("https://")
+                    if fb:
+                        return fb
+                return proxies.get("all") or proxies.get("all://")
         return (
             proxies.get("all")
             or proxies.get("all://")
@@ -555,6 +564,8 @@ _ERROR_KINDS = {
 
 def _translate_error(exc: BaseException) -> RequestException:
     msg = str(exc)
+    if isinstance(exc, ValueError) and msg.startswith("Invalid URL"):
+        return InvalidURL(msg)
     if msg.startswith("[") and "]" in msg:
         kind, _, rest = msg[1:].partition("]")
         cls = _ERROR_KINDS.get(kind)
@@ -571,15 +582,25 @@ def _translate_error(exc: BaseException) -> RequestException:
     return RequestException(msg)
 
 
-def _read_file(path: str) -> bytes:
-    with open(path, "rb") as fh:
+def _read_file(path: Union[str, os.PathLike[str]]) -> bytes:
+    with open(os.fspath(path), "rb") as fh:
         return fh.read()
 
 
-def _split_verify(verify: Union[bool, str, None]) -> Tuple[bool, Optional[str]]:
-    if isinstance(verify, str):
-        return True, verify
+def _split_verify(verify: Union[bool, str, os.PathLike[str], None]) -> Tuple[bool, Optional[str]]:
+    if isinstance(verify, (str, os.PathLike)):
+        return True, os.fspath(verify)
     return (True if verify is None else verify), None
+
+
+def _safe_encoding(enc: Optional[str]) -> str:
+    if not enc:
+        return "utf-8"
+    try:
+        codecs.lookup(enc)
+        return enc
+    except LookupError:
+        return "utf-8"
 
 
 _PEM_CERT_RE = re.compile(rb"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", re.DOTALL)
@@ -818,14 +839,22 @@ class Cookies(dict):
     ) -> Any:
         if domain is not None or path is not None:
             d_norm = self._norm_domain(domain) if domain is not None else None
-            for (cdom, cpath, cname), rec in reversed(list(self._scoped.items())):
+            best_score: Optional[Tuple[int, int, int]] = None
+            best_val: Any = None
+            for idx, ((cdom, cpath, cname), rec) in enumerate(self._scoped.items()):
                 if cname != name:
                     continue
                 if d_norm is not None and not self._domain_matches(d_norm, cdom):
                     continue
                 if path is not None and not self._path_matches(path, cpath):
                     continue
-                return rec["value"]
+                # RFC 6265 §5.4: longer matching path and more specific domain take precedence.
+                score = (len(cpath), len(cdom), idx)
+                if best_score is None or score > best_score:
+                    best_score = score
+                    best_val = rec["value"]
+            if best_score is not None:
+                return best_val
             if d_norm is None and name in self._unscoped:
                 return self._unscoped[name]
             return default
@@ -866,20 +895,33 @@ class Cookies(dict):
                 )
         return out
 
-    def get_dict(self, domain: Optional[str] = None, path: Optional[str] = None) -> Dict[str, str]:
+    def get_dict(
+        self,
+        domain: Optional[str] = None,
+        path: Optional[str] = None,
+        *,
+        is_https: Optional[bool] = None,
+    ) -> Dict[str, str]:
         """Return cookies as a dictionary, optionally filtered by `domain` and `path` (requests-compatible)."""
-        if domain is None and path is None:
+        if domain is None and path is None and is_https is None:
             return dict(self)
         d_norm = self._norm_domain(domain) if domain is not None else None
         out: Dict[str, str] = {}
         if d_norm is None:
             out.update(self._unscoped)
-        for (cdom, cpath, cname), rec in self._scoped.items():
+        best_scores: Dict[str, Tuple[int, int, int]] = {}
+        for idx, ((cdom, cpath, cname), rec) in enumerate(self._scoped.items()):
             if d_norm is not None and not self._domain_matches(d_norm, cdom):
                 continue
             if path is not None and not self._path_matches(path, cpath):
                 continue
-            out[cname] = rec["value"]
+            if is_https is False and rec.get("secure"):
+                continue
+            score = (len(cpath), len(cdom), idx)
+            prev = best_scores.get(cname)
+            if prev is None or score > prev:
+                best_scores[cname] = score
+                out[cname] = rec["value"]
         return out
 
     def unscoped_for_url(self, url: str, extra: Optional[Dict[str, str]] = None) -> Optional[Dict[str, str]]:
@@ -966,7 +1008,7 @@ class Response:
         self.status_code = status_code
         self.headers = CaseInsensitiveDict(headers)
         self.url = url
-        self._encoding: Optional[str] = encoding or _extract_charset(self.headers) or "utf-8"
+        self._encoding: Optional[str] = _safe_encoding(encoding or _extract_charset(self.headers))
         self.elapsed = elapsed
         self.cookies = Cookies(cookies)
         self.http_version = http_version
@@ -982,9 +1024,9 @@ class Response:
         if raw_chunks is not None or async_stream is not None:
             self._content: Optional[bytes] = None
         elif content is _CONTENT_UNSET:
-            self._content = text.encode(self._encoding or "utf-8", errors="replace") if text is not None else b""
+            self._content = text.encode(_safe_encoding(self._encoding), errors="replace") if text is not None else b""
         elif content is None:
-            self._content = text.encode(self._encoding or "utf-8", errors="replace") if text is not None else b""
+            self._content = text.encode(_safe_encoding(self._encoding), errors="replace") if text is not None else b""
         else:
             self._content = bytes(content)
         self._text: Optional[str] = text
@@ -1015,7 +1057,7 @@ class Response:
 
     @property
     def text(self) -> str:
-        eff_enc = self._encoding or "utf-8"
+        eff_enc = _safe_encoding(self._encoding)
         if self._text is None or (self._content is not None and self._text_encoding != eff_enc):
             self._text = self.content.decode(eff_enc, errors="replace")
             self._text_encoding = eff_enc
@@ -1288,7 +1330,7 @@ class Response:
     async def atext(self) -> str:
         """Asynchronously read and decode response text (curl_cffi compatible)."""
         raw = await self.aread()
-        eff_enc = self._encoding or "utf-8"
+        eff_enc = _safe_encoding(self._encoding)
         if self._text is None or self._text_encoding != eff_enc:
             self._text = raw.decode(eff_enc, errors="replace")
             self._text_encoding = eff_enc
@@ -1309,7 +1351,7 @@ class Response:
 
     async def aiter_text(self, chunk_size: Optional[int] = None) -> AsyncIterator[str]:
         """Asynchronously iterate over decoded text chunks (httpx compatible)."""
-        decoder = codecs.getincrementaldecoder(self.encoding or "utf-8")(errors="replace")
+        decoder = codecs.getincrementaldecoder(_safe_encoding(self.encoding))(errors="replace")
         async for chunk in self.aiter_bytes(chunk_size=chunk_size):
             out = decoder.decode(chunk)
             if out:
@@ -1447,8 +1489,10 @@ class Response:
                             ma_val = int(pv.strip().strip('"'))
                         except ValueError:
                             pass
-            # RFC 7838 §3: earlier entries have higher priority; don't let lower-priority duplicates overwrite them.
-            if p_clean not in entries:
+            # RFC 7838 §3: earlier valid entries have higher priority; allow a later valid entry
+            # to replace an earlier expired/revoked (`ma <= 0`) entry for the same protocol.
+            prev_entry = entries.get(p_clean)
+            if prev_entry is None or (prev_entry[1] is not None and prev_entry[1] <= 0):
                 entries[p_clean] = (a_clean, ma_val)
         return False, entries
 
@@ -1484,7 +1528,40 @@ class Response:
 
     @classmethod
     def _is_xpath_query(cls, q: str) -> bool:
-        return q.startswith(("/", "./", "../", "(", "@")) or any(axis in q for axis in cls._XPATH_AXES)
+        if q.startswith(("/", "./", "../", "(", "@")):
+            return True
+        quote: Optional[str] = None
+        bracket = 0
+        escaped = False
+        n = len(q)
+        for i, ch in enumerate(q):
+            if quote is not None:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == quote:
+                    quote = None
+                continue
+            if ch in ("'", '"'):
+                quote = ch
+            elif ch == "[":
+                bracket += 1
+            elif ch == "]":
+                bracket = max(0, bracket - 1)
+            elif bracket == 0:
+                prev_ident = i > 0 and (q[i - 1].isalnum() or q[i - 1] in "_-.#")
+                if not prev_ident:
+                    for axis in cls._XPATH_AXES:
+                        if q.startswith(axis, i):
+                            after = q[i + len(axis):]
+                            is_css_pseudo = after.startswith("attr(") or (
+                                after.startswith("text")
+                                and (len(after) == 4 or after[4].isspace() or after[4] == ",")
+                            )
+                            if not is_css_pseudo:
+                                return True
+        return False
 
     def _get_doc(self) -> Any:
         if _rust_parse_html is None:
@@ -1535,8 +1612,9 @@ class Response:
         """Auto-dispatch all matches: JSON path (`$.`, `$..`, `$[`), XPath (`/...`, `.//...`, XPath axes), or CSS3 (incl. `::text`/`::attr(...)`)."""
         q = query.strip()
         if q.startswith(("$.", "$[")):
-            val = self.json_path(q, default=None)
-            if val is None:
+            sentinel = object()
+            val = self.json_path(q, default=sentinel)
+            if val is sentinel:
                 return []
             return val if isinstance(val, list) else [val]
         if self._is_xpath_query(q):
@@ -1655,8 +1733,13 @@ class WebSocket:
             raise _translate_error(exc) from exc
 
     def recv_text(self) -> Optional[str]:
-        msg = self.recv()
-        return None if msg is None else msg[1].decode("utf-8", errors="replace")
+        while True:
+            msg = self.recv()
+            if msg is None or msg[0] == "close":
+                return None
+            if msg[0] in ("ping", "pong"):
+                continue
+            return msg[1].decode("utf-8", errors="replace")
 
     def recv_json(self) -> Any:
         txt = self.recv_text()
@@ -1704,8 +1787,13 @@ class AsyncWebSocket:
         return None if res is None else (res[0], bytes(res[1]))
 
     async def recv_text(self) -> Optional[str]:
-        msg = await self.recv()
-        return None if msg is None else msg[1].decode("utf-8", errors="replace")
+        while True:
+            msg = await self.recv()
+            if msg is None or msg[0] == "close":
+                return None
+            if msg[0] in ("ping", "pong"):
+                continue
+            return msg[1].decode("utf-8", errors="replace")
 
     async def recv_json(self) -> Any:
         txt = await self.recv_text()

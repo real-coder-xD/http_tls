@@ -7,6 +7,53 @@ pub(crate) struct ResolvedEmulation {
     pub emulation: Emulation,
     pub ua_override: Option<String>,
     pub sec_ch_ua_override: Option<String>,
+    pub canonical_name: String,
+}
+
+fn pick_random_preset(weighted: bool) -> &'static str {
+    const RANDOM_POOL: &[&str] = &[
+        "chrome_149",
+        "chrome_149_macos",
+        "chrome_149_linux",
+        "chrome_148",
+        "chrome_145",
+        "edge_148",
+        "edge_145_macos",
+        "firefox_151",
+        "firefox_151_macos",
+        "firefox_151_linux",
+        "firefox_148",
+        "safari_26_4",
+        "safari_18_5",
+        "safari_ios_26_2",
+        "opera_131",
+    ];
+    // Market-share weighted pool (Chrome/Edge desktop majority, Firefox/Safari minority)
+    const WEIGHTED_POOL: &[&str] = &[
+        "chrome_149",
+        "chrome_149",
+        "chrome_149",
+        "chrome_149_macos",
+        "chrome_149_macos",
+        "chrome_148",
+        "chrome_148",
+        "chrome_149_linux",
+        "edge_148",
+        "edge_148",
+        "safari_26_4",
+        "safari_26_4",
+        "safari_ios_26_2",
+        "firefox_151",
+        "firefox_151_macos",
+        "opera_131",
+    ];
+    let pool = if weighted { WEIGHTED_POOL } else { RANDOM_POOL };
+    let mut rnd = [0u8; 4];
+    unsafe {
+        btls_sys::RAND_bytes(rnd.as_mut_ptr(), rnd.len());
+    }
+    let idx = (u32::from_ne_bytes(rnd) as usize) % pool.len();
+    pool[idx]
 }
 
 fn first_number(s: &str) -> Option<u32> {
@@ -82,18 +129,10 @@ pub(crate) fn resolve_emulation(preset: &str) -> ResolvedEmulation {
     let lower = preset.trim().to_lowercase().replace('-', "_");
 
     if lower == "random" {
-        return ResolvedEmulation {
-            emulation: Emulation::random(),
-            ua_override: None,
-            sec_ch_ua_override: None,
-        };
+        return resolve_emulation(pick_random_preset(false));
     }
     if lower == "weighted_random" || lower == "auto" {
-        return ResolvedEmulation {
-            emulation: Emulation::weighted_random(),
-            ua_override: None,
-            sec_ch_ua_override: None,
-        };
+        return resolve_emulation(pick_random_preset(true));
     }
 
     let platform = platform_from_name(&lower);
@@ -106,6 +145,7 @@ pub(crate) fn resolve_emulation(preset: &str) -> ResolvedEmulation {
                 .build(),
             ua_override: None,
             sec_ch_ua_override: None,
+            canonical_name: "chrome_149".to_string(),
         };
     }
     if lower.starts_with("chrome") {
@@ -169,6 +209,7 @@ pub(crate) fn resolve_emulation(preset: &str) -> ResolvedEmulation {
             emulation: Emulation::builder().profile(profile).platform(platform).build(),
             ua_override: ua_ov,
             sec_ch_ua_override: ch_ov,
+            canonical_name: lower,
         };
     }
 
@@ -212,6 +253,7 @@ pub(crate) fn resolve_emulation(preset: &str) -> ResolvedEmulation {
             emulation: Emulation::builder().profile(profile).platform(platform).build(),
             ua_override: ua_ov,
             sec_ch_ua_override: ch_ov,
+            canonical_name: lower,
         };
     }
 
@@ -258,6 +300,7 @@ pub(crate) fn resolve_emulation(preset: &str) -> ResolvedEmulation {
             emulation: Emulation::builder().profile(profile).platform(platform).build(),
             ua_override: ua_ov,
             sec_ch_ua_override: None,
+            canonical_name: lower,
         };
     }
 
@@ -305,6 +348,7 @@ pub(crate) fn resolve_emulation(preset: &str) -> ResolvedEmulation {
             emulation: Emulation::builder().profile(profile).platform(platform).build(),
             ua_override: None,
             sec_ch_ua_override: None,
+            canonical_name: lower,
         };
     }
 
@@ -332,6 +376,7 @@ pub(crate) fn resolve_emulation(preset: &str) -> ResolvedEmulation {
             emulation: Emulation::builder().profile(profile).platform(platform).build(),
             ua_override: None,
             sec_ch_ua_override: None,
+            canonical_name: lower,
         };
     }
 
@@ -351,6 +396,7 @@ pub(crate) fn resolve_emulation(preset: &str) -> ResolvedEmulation {
             emulation: Emulation::builder().profile(profile).platform(Platform::Android).build(),
             ua_override: None,
             sec_ch_ua_override: None,
+            canonical_name: lower,
         };
     }
 
@@ -361,6 +407,7 @@ pub(crate) fn resolve_emulation(preset: &str) -> ResolvedEmulation {
             .build(),
         ua_override: None,
         sec_ch_ua_override: None,
+        canonical_name: "chrome_149".to_string(),
     }
 }
 
@@ -395,8 +442,32 @@ pub(crate) fn default_h3_browser_headers(
     }
 
     if lower.starts_with("safari") {
+        let is_ios = lower.contains("ios");
+        let is_ipad = lower.contains("ipad");
+        let ver_parts: Vec<&str> = lower
+            .split('_')
+            .filter(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+            .collect();
+        let ver_str = if ver_parts.is_empty() {
+            "26.4".to_string()
+        } else {
+            ver_parts.join(".")
+        };
+        let os_ver_us = ver_str.replace('.', "_");
         let ua = ua_ov.map(|s| s.to_string()).unwrap_or_else(|| {
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.4 Safari/605.1.15".to_string()
+            if is_ios {
+                format!(
+                    "Mozilla/5.0 (iPhone; CPU iPhone OS {os_ver_us} like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/{ver_str} Mobile/15E148 Safari/604.1"
+                )
+            } else if is_ipad {
+                format!(
+                    "Mozilla/5.0 (iPad; CPU OS {os_ver_us} like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/{ver_str} Mobile/15E148 Safari/604.1"
+                )
+            } else {
+                format!(
+                    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/{ver_str} Safari/605.1.15"
+                )
+            }
         });
         return vec![
             ("sec-fetch-dest".to_string(), "document".to_string()),
@@ -445,6 +516,8 @@ pub(crate) fn default_h3_browser_headers(
         };
         if brand == "Microsoft Edge" {
             format!("{base} Edg/{ver}.0.0.0")
+        } else if brand == "Opera" {
+            format!("{base} OPR/{ver}.0.0.0")
         } else {
             base
         }

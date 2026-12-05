@@ -83,6 +83,7 @@ __all__ = [
     "auth",
     "challenge",
     "codes",
+    "status_codes",
     "exceptions",
     "structures",
     "CaseInsensitiveDict",

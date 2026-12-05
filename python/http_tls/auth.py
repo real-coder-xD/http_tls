@@ -44,7 +44,7 @@ class BearerAuth(AuthBase):
 
 
 _DIGEST_KV_RE = re.compile(r'([a-zA-Z0-9_-]+)\s*=\s*(?:"((?:\\.|[^"\\])*)"|([^\s,]*))')
-_NEXT_SCHEME_RE = re.compile(r'^[a-zA-Z0-9!#$%&\'*+\-.^_`|~]+\s+(?![=])')
+_NEXT_SCHEME_RE = re.compile(r'^[a-zA-Z0-9!#$%&\'*+\-.^_`|~]+(?:\s+(?![=])|\s*(?:,|$))')
 
 
 class DigestAuth(AuthBase):

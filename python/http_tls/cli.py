@@ -87,12 +87,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         parser.print_help()
         return 2
 
+    _JSON_UNSET = object()
     try:
         headers = _parse_headers(args.header)
-        json_payload = _json.loads(args.json_body) if args.json_body is not None else None
+        json_payload: Any = _json.loads(args.json_body) if args.json_body is not None else _JSON_UNSET
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+
+    req_data: Any = args.data
+    req_json: Any = None
+    if json_payload is not _JSON_UNSET:
+        if json_payload is None:
+            req_data = b"null"
+            if not any(k.lower() == "content-type" for k in headers):
+                headers["Content-Type"] = "application/json"
+        else:
+            req_json = json_payload
 
     try:
         with http_tls.Session(
@@ -110,8 +121,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 args.method.upper(),
                 args.url,
                 headers=headers or None,
-                data=args.data,
-                json=json_payload,
+                data=req_data,
+                json=req_json,
             )
 
         if args.info:

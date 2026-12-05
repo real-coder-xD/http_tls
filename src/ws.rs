@@ -226,7 +226,12 @@ impl NativeWebSocket {
         let stream = Arc::clone(&self.stream);
         let cancel = Arc::clone(&self.cancel);
         let cancelled = Arc::clone(&self.cancelled);
-        pyo3_async_runtimes::tokio::future_into_py(py, recv_next_ws(stream, cancel, cancelled))
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let res = recv_next_ws(stream, cancel, cancelled).await?;
+            Ok(Python::with_gil(|py| {
+                res.map(|(k, b)| (k, PyBytes::new(py, &b).unbind()))
+            }))
+        })
     }
 
     #[pyo3(signature = (code = 1000, reason = ""))]

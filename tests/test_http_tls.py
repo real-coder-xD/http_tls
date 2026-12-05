@@ -1221,4 +1221,165 @@ def test_second_pass_bugfix_regressions(http_server):
     asyncio.run(_check_async_digest())
 
 
+def test_third_pass_bugfix_regressions(http_server, tmp_path):
+    import asyncio
+    import io
+    from pathlib import Path
+    from http_tls import (
+        Session,
+        AsyncSession,
+        DigestAuth,
+        InvalidURL,
+        MockTransport,
+        Response,
+        STABLE_PRESETS,
+    )
+    from http_tls.solvers import _format_playwright_proxy, _SingleflightCoordinator
+
+    local_server, _ = http_server
+
+    # 1. Hard-panic bounds rejected cleanly in Python/Rust (HTTP/2 31-bit windows, QUIC 62-bit VarInt)
+    with pytest.raises(ValueError, match="initial_connection_window_size"):
+        Session(http2_options={"initial_connection_window_size": 2_147_483_648})
+    with pytest.raises(ValueError, match="initial_window_size"):
+        Session(http2_options={"initial_window_size": 2_147_483_648})
+    with pytest.raises(ValueError, match="max_field_section_size"):
+        Session(quic_options={"max_field_section_size": 1 << 62})
+    with pytest.raises(ValueError, match="window"):
+        Session(akamai_h2="1:65536|2147483647|0|m,a,s,p")
+
+    # 2. InvalidURL raised and catchable as both InvalidURL and RequestException
+    with Session() as s_bad:
+        with pytest.raises(InvalidURL):
+            s_bad.get("not-a-valid-url")
+
+    # 3. STABLE_PRESETS excludes random/weighted_random even with compiled _core
+    assert "random" not in STABLE_PRESETS
+    assert "weighted_random" not in STABLE_PRESETS
+
+    # 4. Scheme-only proxies={"http": ...} does NOT set session-wide default_proxy in Rust
+    import http_tls.requests as _req_mod
+    captured_default_px: dict = {}
+    orig_rs = _req_mod._RustSession
+
+    def _spy_rs(*args, **kwargs):
+        captured_default_px["proxy"] = kwargs.get("proxy")
+        return orig_rs(*args, **kwargs)
+
+    _req_mod._RustSession = _spy_rs
+    try:
+        with Session(proxies={"http": "http://127.0.0.1:18888"}):
+            assert captured_default_px["proxy"] is None
+    finally:
+        _req_mod._RustSession = orig_rs
+
+    # 5. MockTransport cookie domain isolation + Secure cookie NOT sent over http://
+    seen_mock_cookies = []
+    def mock_ck_handler(req):
+        seen_mock_cookies.append((req["url"], dict(req["cookies"] or {})))
+        if req["url"] == "https://bank.test/login":
+            return {"status_code": 200, "cookies": {"sid": "topsecret"}, "content": b"ok"}
+        return {"status_code": 200, "content": b"ok"}
+
+    with Session(transport=MockTransport(mock_ck_handler)) as sm:
+        sm.get("https://bank.test/login")
+        sm.get("https://evil.test/")
+        sm.get("http://bank.test/")
+        sm.get("https://bank.test/account")
+    assert "sid" not in seen_mock_cookies[1][1]  # no cross-domain leak
+    assert "sid" not in seen_mock_cookies[2][1]  # secure cookie not sent over plaintext http://
+    assert seen_mock_cookies[3][1].get("sid") == "topsecret"
+
+    # 6. Partial event_hooks dict does not raise KeyError
+    with Session(transport=MockTransport(lambda r: {"status_code": 200, "content": b"ok"})) as sh:
+        hook_hits = []
+        sh.event_hooks = {"request": [lambda ctx: hook_hits.append(ctx["url"])]}
+        assert sh.get("https://hooks.test/").status_code == 200
+        assert hook_hits == ["https://hooks.test/"]
+
+    # 7. Response: unknown charset fallback, _is_xpath_query CSS safety, find_all JSON null, Alt-Svc ma=0 fallback
+    r_enc = Response(200, {"Content-Type": "text/html; charset=bogus-xyz"}, "https://e.test/", content=b"hello")
+    assert r_enc.text == "hello"
+
+    r_css = Response(
+        200,
+        {"Content-Type": "text/html"},
+        "https://css.test/",
+        text='<a href="descendant::1">hit</a><div class="parent">P</div>',
+    )
+    assert r_css.find('a[href*="descendant::"]::text') == "hit"
+    assert r_css.find("div.parent::text") == "P"
+
+    r_null = Response(200, {"Content-Type": "application/json"}, "https://j.test/", text='{"a": null}')
+    assert r_null.find_all("$.a") == [None]
+
+    r_alt = Response(200, {"Alt-Svc": 'h3=":443"; ma=0, h3=":8443"; ma=3600'}, "https://alt.test/", content=b"")
+    assert r_alt.alt_svc == {"h3": ":8443"}
+
+    # 8. _lookup_alt_svc_h3 uppercase HTTPS:// and malformed :port rejection
+    with Session() as s_alt:
+        s_alt._record_alt_svc(Response(200, {"Alt-Svc": 'h3=":8443"; ma=3600'}, "https://up.test/", content=b""))
+        assert s_alt._lookup_alt_svc_h3("HTTPS://up.test/") == (True, 8443)
+        s_alt.alt_svc_cache["bad.test"] = {"h3": ":notaport"}
+        assert s_alt._lookup_alt_svc_h3("https://bad.test/") == (False, None)
+
+    # 9. Cookies RFC 6265 path specificity + delete_cookie IPv6/host:port
+    with Session() as sc:
+        sc.cookies.set("k", "specific", domain="example.com", path="/api")
+        sc.cookies.set("k", "root", domain="example.com", path="/")
+        assert sc.cookies.get("k", domain="example.com", path="/api") == "specific"
+        assert sc.cookies.get_dict(domain="example.com", path="/api")["k"] == "specific"
+        sc._session.set_cookie("ip6", "1", "::1", "/", False, False)
+        sc._session.delete_cookie("ip6", "::1", "/")
+        assert not any(c[0] == "ip6" for c in sc._session.all_cookies())
+        sc._session.set_cookie("hp", "1", "example.test:8443", "/", False, False)
+        sc._session.delete_cookie("hp", "example.test:8443", "/")
+        assert not any(c[0] == "hp" for c in sc._session.all_cookies())
+
+    # 10. PathLike for load_storage_state & _split_verify, schemeless playwright proxy, DigestAuth Negotiate,
+    st_file = tmp_path / "state.json"
+    st_file.write_text('{"cookies": [{"name": "p", "value": "1", "domain": "p.test", "path": "/"}]}', encoding="utf-8")
+    with Session() as sp:
+        sp.load_storage_state(Path(st_file))
+        assert sp.cookies.get("p", domain="p.test") == "1"
+
+    assert _format_playwright_proxy("127.0.0.1:8080") == {"server": "http://127.0.0.1:8080"}
+    chal = DigestAuth.parse_challenge('Digest realm="real", nonce="n1", Negotiate, realm="evil", nonce="n2"')
+    assert chal is not None and chal["realm"] == "real" and chal["nonce"] == "n1"
+
+    # 11. Tuple-list params & gather with BytesIO in common_kwargs & method=None
+    with Session(base_url=local_server) as sg:
+        r_tp = sg.get("/echo", params=[("t", "1"), ("t", "2")])
+        assert "t=1&t=2" in r_tp.json()["path"]
+        buf = io.BytesIO(b"shared-upload")
+        resps = sg.gather(["/echo", "/echo"], method="POST", files={"f": ("u.txt", buf, "text/plain")})
+        assert all("shared-upload" in r.json()["body"] for r in resps)
+        res_none_m = sg._session.gather([{"url": f"{local_server}/echo", "method": None}], concurrency=1)
+        assert res_none_m[0].status_code == 200
+
+    # 12. Singleflight leader cancellation delivers RuntimeError (not CancelledError) to uncancelled waiter
+    async def _check_sf_leader_cancel():
+        coord = _SingleflightCoordinator()
+        started = asyncio.Event()
+        gate = asyncio.Event()
+
+        async def slow_leader():
+            started.set()
+            await gate.wait()
+            return {"cookies": [{"name": "c", "value": "1"}]}
+
+        t_lead = asyncio.create_task(coord.execute_async("https://leadcancel.test", None, 10.0, 5.0, slow_leader))
+        await started.wait()
+        t_wait = asyncio.create_task(coord.execute_async("https://leadcancel.test", None, 10.0, 5.0, slow_leader))
+        await asyncio.sleep(0.02)
+        t_lead.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t_lead
+        with pytest.raises(RuntimeError, match="cancelled"):
+            await t_wait
+
+    asyncio.run(_check_sf_leader_cancel())
+
+
+
 

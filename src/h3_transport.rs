@@ -143,10 +143,14 @@ pub(crate) fn decompress_h3_body(mut raw: Vec<u8>, content_encoding: Option<&str
         return raw;
     };
     // RFC 9110 §8.4: stacked encodings (e.g. "gzip, br") are decoded in reverse order.
+    // Stop immediately on any unknown outer encoding so inner decoders never touch opaque bytes.
     for token in header.rsplit(',') {
         let enc = token.trim().to_ascii_lowercase();
         if enc.is_empty() || enc == "identity" {
             continue;
+        }
+        if !matches!(enc.as_str(), "gzip" | "x-gzip" | "deflate" | "br" | "zstd") {
+            break;
         }
         raw = decompress_single_encoding(raw, &enc);
     }
@@ -252,7 +256,8 @@ pub(crate) fn build_h3_session_builder(
     let send_grease = quic_options.and_then(|q| q.send_grease).unwrap_or(true);
     let max_field_section = quic_options
         .and_then(|q| q.max_field_section_size)
-        .unwrap_or(if is_firefox { 65_536 } else { 262_144 });
+        .unwrap_or(if is_firefox { 65_536 } else { 262_144 })
+        .min((1u64 << 62) - 1);
     let enable_datagram = quic_options
         .and_then(|q| q.enable_datagram)
         .unwrap_or(!is_safari);
@@ -421,12 +426,25 @@ pub(crate) struct H3PoolInner {
     dial_locks: HashMap<H3PoolKey, Arc<tokio::sync::Mutex<()>>>,
 }
 
+impl Drop for H3PoolInner {
+    fn drop(&mut self) {
+        for (_, entry) in self.conns.drain() {
+            entry.close();
+        }
+    }
+}
+
 pub(crate) type H3Pool = Arc<tokio::sync::Mutex<H3PoolInner>>;
 
 pub(crate) fn clear_h3_pool_sync(h3_pool: &H3Pool) {
+    let has_external_holders = Arc::strong_count(h3_pool) > 1;
     if let Ok(mut guard) = h3_pool.try_lock() {
         for (_, entry) in guard.conns.drain() {
-            entry.close();
+            if has_external_holders {
+                evict_and_drain(entry);
+            } else {
+                entry.close();
+            }
         }
         guard.dial_locks.clear();
         return;
@@ -435,7 +453,11 @@ pub(crate) fn clear_h3_pool_sync(h3_pool: &H3Pool) {
     runtime().spawn(async move {
         let mut guard = pool.lock().await;
         for (_, entry) in guard.conns.drain() {
-            entry.close();
+            if has_external_holders {
+                evict_and_drain(entry);
+            } else {
+                entry.close();
+            }
         }
         guard.dial_locks.clear();
     });
@@ -888,6 +910,10 @@ impl SingleStreamStage {
             && (((b0 as u16) << 8) | (b1 as u16)).is_multiple_of(31)
     }
 
+    fn is_limit_err(e: &std::io::Error) -> bool {
+        e.kind() == std::io::ErrorKind::InvalidData && e.to_string().contains("safety limit")
+    }
+
     fn push(&mut self, input: &[u8]) -> Result<Vec<u8>, String> {
         if input.is_empty() {
             return Ok(Vec::new());
@@ -897,23 +923,36 @@ impl SingleStreamStage {
             if pending.len() < 2 {
                 return Ok(Vec::new());
             }
-            let buf = std::mem::take(pending);
-            let try_zlib = Self::looks_like_zlib_header(buf[0], buf[1]);
+            let try_zlib = Self::looks_like_zlib_header(pending[0], pending[1]);
             if try_zlib {
                 let sink_z = SharedVec::default();
                 let mut zdec = flate2::write::ZlibDecoder::new(sink_z.clone());
-                if zdec.write_all(&buf).is_ok() {
-                    let _ = zdec.flush();
-                    let out = sink_z.drain_bytes();
-                    *self = Self::Zlib(zdec, sink_z);
-                    return Ok(out);
+                match zdec.write_all(pending).and_then(|()| zdec.flush()) {
+                    Ok(()) => {
+                        let out = sink_z.drain_bytes();
+                        // Avoid locking into Zlib on a tiny 2-byte prefix whose header only matched by chance
+                        // (e.g., raw RFC 1951 deflate starting with 0x08 0x1d or 0x78 0x01) until bytes decode.
+                        if !out.is_empty() || pending.len() >= 32 {
+                            pending.clear();
+                            *self = Self::Zlib(zdec, sink_z);
+                            return Ok(out);
+                        }
+                        return Ok(Vec::new());
+                    }
+                    Err(e) if Self::is_limit_err(&e) => {
+                        return Err(format!("[request] Stream zlib decode failed: {e}"));
+                    }
+                    Err(_) => {
+                        // Fall through to raw RFC 1951 deflate
+                    }
                 }
             }
+            let buf = std::mem::take(pending);
             let sink_r = SharedVec::default();
             let mut rdec = flate2::write::DeflateDecoder::new(sink_r.clone());
             rdec.write_all(&buf)
+                .and_then(|()| rdec.flush())
                 .map_err(|e| format!("[request] Stream deflate decode failed: {e}"))?;
-            let _ = rdec.flush();
             let out = sink_r.drain_bytes();
             *self = Self::RawDeflate(rdec, sink_r);
             return Ok(out);
@@ -922,74 +961,103 @@ impl SingleStreamStage {
             Self::DeflateAuto(_) => unreachable!(),
             Self::Gzip(dec, sink) => {
                 dec.write_all(input)
+                    .and_then(|()| dec.flush())
                     .map_err(|e| format!("[request] Stream gzip decode failed: {e}"))?;
-                let _ = dec.flush();
                 Ok(sink.drain_bytes())
             }
             Self::Zlib(dec, sink) => {
                 dec.write_all(input)
+                    .and_then(|()| dec.flush())
                     .map_err(|e| format!("[request] Stream zlib decode failed: {e}"))?;
-                let _ = dec.flush();
                 Ok(sink.drain_bytes())
             }
             Self::RawDeflate(dec, sink) => {
                 dec.write_all(input)
+                    .and_then(|()| dec.flush())
                     .map_err(|e| format!("[request] Stream raw deflate decode failed: {e}"))?;
-                let _ = dec.flush();
                 Ok(sink.drain_bytes())
             }
             Self::Brotli(dec, sink) => {
                 dec.write_all(input)
+                    .and_then(|()| dec.flush())
                     .map_err(|e| format!("[request] Stream brotli decode failed: {e}"))?;
-                let _ = dec.flush();
                 Ok(sink.drain_bytes())
             }
             Self::Zstd(dec, sink) => {
                 dec.write_all(input)
+                    .and_then(|()| dec.flush())
                     .map_err(|e| format!("[request] Stream zstd decode failed: {e}"))?;
-                let _ = dec.flush();
                 Ok(sink.drain_bytes())
             }
         }
     }
 
-    fn finish(self) -> Vec<u8> {
+    fn finish(self) -> Result<Vec<u8>, String> {
         match self {
             Self::DeflateAuto(pending) => {
                 if pending.is_empty() {
-                    return Vec::new();
+                    return Ok(Vec::new());
+                }
+                if pending.len() >= 2 && Self::looks_like_zlib_header(pending[0], pending[1]) {
+                    let sink_z = SharedVec::default();
+                    let mut zdec = flate2::write::ZlibDecoder::new(sink_z.clone());
+                    match zdec.write_all(&pending).and_then(|()| zdec.try_finish()) {
+                        Ok(()) => {
+                            drop(zdec);
+                            return Ok(sink_z.drain_bytes());
+                        }
+                        Err(e) if Self::is_limit_err(&e) => {
+                            return Err(format!("[request] Stream zlib finish failed: {e}"));
+                        }
+                        Err(_) => {}
+                    }
                 }
                 let sink_r = SharedVec::default();
                 let mut rdec = flate2::write::DeflateDecoder::new(sink_r.clone());
-                let _ = rdec.write_all(&pending);
-                let _ = rdec.try_finish();
+                rdec.write_all(&pending)
+                    .and_then(|()| rdec.try_finish())
+                    .map_err(|e| format!("[request] Stream deflate finish failed: {e}"))?;
                 drop(rdec);
-                sink_r.drain_bytes()
+                Ok(sink_r.drain_bytes())
             }
             Self::Gzip(mut dec, sink) => {
-                let _ = dec.try_finish();
+                if let Err(e) = dec.try_finish() {
+                    if Self::is_limit_err(&e) {
+                        return Err(format!("[request] Stream gzip finish failed: {e}"));
+                    }
+                }
                 drop(dec);
-                sink.drain_bytes()
+                Ok(sink.drain_bytes())
             }
             Self::Zlib(mut dec, sink) => {
-                let _ = dec.try_finish();
+                if let Err(e) = dec.try_finish() {
+                    if Self::is_limit_err(&e) {
+                        return Err(format!("[request] Stream zlib finish failed: {e}"));
+                    }
+                }
                 drop(dec);
-                sink.drain_bytes()
+                Ok(sink.drain_bytes())
             }
             Self::RawDeflate(mut dec, sink) => {
-                let _ = dec.try_finish();
+                if let Err(e) = dec.try_finish() {
+                    if Self::is_limit_err(&e) {
+                        return Err(format!("[request] Stream deflate finish failed: {e}"));
+                    }
+                }
                 drop(dec);
-                sink.drain_bytes()
+                Ok(sink.drain_bytes())
             }
             Self::Brotli(mut dec, sink) => {
-                let _ = dec.flush();
+                dec.flush()
+                    .map_err(|e| format!("[request] Stream brotli finish failed: {e}"))?;
                 drop(dec);
-                sink.drain_bytes()
+                Ok(sink.drain_bytes())
             }
             Self::Zstd(mut dec, sink) => {
-                let _ = dec.flush();
+                dec.flush()
+                    .map_err(|e| format!("[request] Stream zstd finish failed: {e}"))?;
                 drop(dec);
-                sink.drain_bytes()
+                Ok(sink.drain_bytes())
             }
         }
     }
@@ -1058,19 +1126,19 @@ impl H3StreamDecoder {
         Ok(Bytes::from(cur))
     }
 
-    pub(crate) fn finish(self) -> Bytes {
+    pub(crate) fn finish(self) -> Result<Bytes, String> {
         if self.stages.is_empty() {
-            return Bytes::new();
+            return Ok(Bytes::new());
         }
         let mut cur: Vec<u8> = Vec::new();
         for mut stage in self.stages {
             if !cur.is_empty() {
-                cur = stage.push(&cur).unwrap_or_default();
+                cur = stage.push(&cur)?;
             }
-            let tail = stage.finish();
+            let tail = stage.finish()?;
             cur.extend_from_slice(&tail);
         }
-        Bytes::from(cur)
+        Ok(Bytes::from(cur))
     }
 }
 
@@ -1397,7 +1465,14 @@ pub(crate) async fn execute_h3_request(
                 doh_client.as_ref(),
                 hop_port,
             )
-            .await?;
+            .await
+            .map_err(|e| {
+                if hop > 0 {
+                    CoreError::runtime(format!("[redirect_hop] {}", e.message()))
+                } else {
+                    e
+                }
+            })?;
             hop_port = None;
 
             let is_redir = matches!(status_code, 301 | 302 | 303 | 307 | 308);
@@ -1534,7 +1609,14 @@ pub(crate) async fn execute_h3_stream(
                 doh_client.as_ref(),
                 hop_port,
             )
-            .await?;
+            .await
+            .map_err(|e| {
+                if hop > 0 {
+                    CoreError::runtime(format!("[redirect_hop] {}", e.message()))
+                } else {
+                    e
+                }
+            })?;
             hop_port = None;
 
             let is_redir = matches!(status_code, 301 | 302 | 303 | 307 | 308);
@@ -1592,18 +1674,22 @@ pub(crate) async fn execute_h3_stream(
             let decoder = H3StreamDecoder::from_encoding(content_encoding.as_deref());
 
             // Incremental QUIC DATA frame stream: zero whole-body buffering in RAM.
+            // Retains `h3_pool` handle so dropping `NativeSession` before reading the stream
+            // cannot tear down the underlying QUIC endpoint prematurely.
             let read_timeout = spec.timeout;
+            let pool_keepalive = Arc::clone(&h3_pool);
             let body_stream: BodyStream = Box::pin(futures_util::stream::unfold(
-                (stream, Some(decoder), read_timeout),
-                |(mut req_stream, mut dec_opt, rt)| async move {
+                (stream, Some(decoder), read_timeout, Some(pool_keepalive)),
+                |(mut req_stream, mut dec_opt, rt, mut keepalive)| async move {
                     let dec = dec_opt.as_mut()?;
                     loop {
                         match tokio::time::timeout(rt, req_stream.recv_data()).await {
                             Err(_) => {
                                 dec_opt.take();
+                                keepalive.take();
                                 return Some((
                                     Err(CoreError::runtime("[timeout] HTTP/3 stream read timed out")),
-                                    (req_stream, None, rt),
+                                    (req_stream, None, rt, None),
                                 ));
                             }
                             Ok(Ok(Some(mut buf))) => {
@@ -1615,27 +1701,34 @@ pub(crate) async fn execute_h3_stream(
                                     Ok(b) => b,
                                     Err(e) => {
                                         dec_opt.take();
-                                        return Some((Err(CoreError::runtime(e)), (req_stream, None, rt)));
+                                        keepalive.take();
+                                        return Some((Err(CoreError::runtime(e)), (req_stream, None, rt, None)));
                                     }
                                 };
                                 if !out.is_empty() {
-                                    return Some((Ok(out), (req_stream, dec_opt, rt)));
+                                    return Some((Ok(out), (req_stream, dec_opt, rt, keepalive)));
                                 }
                             }
                             Ok(Ok(None)) => {
-                                let finished = dec_opt.take().map(|d| d.finish()).unwrap_or_default();
-                                if !finished.is_empty() {
-                                    return Some((Ok(finished), (req_stream, None, rt)));
+                                keepalive.take();
+                                match dec_opt.take().map(|d| d.finish()) {
+                                    Some(Ok(finished)) if !finished.is_empty() => {
+                                        return Some((Ok(finished), (req_stream, None, rt, None)));
+                                    }
+                                    Some(Err(e)) => {
+                                        return Some((Err(CoreError::runtime(e)), (req_stream, None, rt, None)));
+                                    }
+                                    _ => return None,
                                 }
-                                return None;
                             }
                             Ok(Err(e)) => {
                                 dec_opt.take();
+                                keepalive.take();
                                 return Some((
                                     Err(CoreError::runtime(format!(
                                         "[request] HTTP/3 recv_data failed: {e}"
                                     ))),
-                                    (req_stream, None, rt),
+                                    (req_stream, None, rt, None),
                                 ));
                             }
                         }
@@ -1685,7 +1778,7 @@ mod tests {
         let mut out = Vec::new();
         out.extend_from_slice(&dec.push(&compressed[..5]).unwrap());
         out.extend_from_slice(&dec.push(&compressed[5..]).unwrap());
-        out.extend_from_slice(&dec.finish());
+        out.extend_from_slice(&dec.finish().unwrap());
         assert_eq!(out, payload);
 
         // 2. Raw deflate fed 1 byte at a time (must not misdetect as zlib on 1-byte first chunk)
@@ -1698,7 +1791,7 @@ mod tests {
         for b in &raw_deflate {
             out_raw.extend_from_slice(&d_raw.push(std::slice::from_ref(b)).unwrap());
         }
-        out_raw.extend_from_slice(&d_raw.finish());
+        out_raw.extend_from_slice(&d_raw.finish().unwrap());
         assert_eq!(out_raw, payload);
 
         // 3. Zlib-wrapped deflate fed 1 byte at a time
@@ -1711,7 +1804,7 @@ mod tests {
         for b in &zlib_bytes {
             out_zlib.extend_from_slice(&d_zlib.push(std::slice::from_ref(b)).unwrap());
         }
-        out_zlib.extend_from_slice(&d_zlib.finish());
+        out_zlib.extend_from_slice(&d_zlib.finish().unwrap());
         assert_eq!(out_zlib, payload);
     }
 }

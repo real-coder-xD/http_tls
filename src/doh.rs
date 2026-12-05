@@ -66,18 +66,24 @@ pub fn extract_ech_from_doh_json(body: &str) -> Option<(Vec<u8>, u64)> {
         };
         let mut search_from = 0;
         while let Some(rel) = data[search_from..].find("ech=") {
-            let start = search_from + rel + 4;
-            let rest = &data[start..];
-            let trimmed = rest.strip_prefix('"').unwrap_or(rest);
-            let b64: String = trimmed
-                .chars()
-                .take_while(|c| {
-                    c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '-' | '_')
-                })
-                .collect();
-            if b64.len() >= 16 {
-                if let Some(decoded) = decode_base64_ech(&b64) {
-                    return Some((decoded, ttl_secs));
+            let match_idx = search_from + rel;
+            let start = match_idx + 4;
+            // Enforce SvcParam key boundary so e.g. `tech="..."` cannot match `ech=`.
+            let at_boundary = match_idx == 0
+                || data.as_bytes()[match_idx - 1].is_ascii_whitespace();
+            if at_boundary {
+                let rest = &data[start..];
+                let trimmed = rest.strip_prefix('"').unwrap_or(rest);
+                let b64: String = trimmed
+                    .chars()
+                    .take_while(|c| {
+                        c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '-' | '_')
+                    })
+                    .collect();
+                if b64.len() >= 16 {
+                    if let Some(decoded) = decode_base64_ech(&b64) {
+                        return Some((decoded, ttl_secs));
+                    }
                 }
             }
             search_from = start;

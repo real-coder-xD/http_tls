@@ -658,6 +658,8 @@ unsafe extern "C" fn quic_new_session_cb(
                 guard.clear();
             }
             guard.insert(st.ticket_key.clone(), bytes);
+        } else {
+            ffi::ERR_clear_error();
         }
     }
     // Return 0 so BoringSSL retains ownership and frees `session` cleanly.
@@ -990,19 +992,24 @@ impl BoringQuicClientConfig {
                 }
             }
 
-            // Eagerly validate non-empty ECH config list so invalid ECH never downgrades to cleartext SNI
+            // Eagerly validate explicit ECH config list (fail closed on empty or invalid bytes / OOM)
             if let Some(ref ech_list) = ech_config_list {
-                if !ech_list.is_empty() {
-                    let probe = ffi::SSL_new(ctx);
-                    if !probe.is_null() {
-                        let ok = ffi::SSL_set1_ech_config_list(probe, ech_list.as_ptr(), ech_list.len());
-                        ffi::SSL_free(probe);
-                        if ok != 1 {
-                            let err = last_boring_error();
-                            ffi::SSL_CTX_free(ctx);
-                            return Err(format!("[ssl] Invalid ECH config list: {err}"));
-                        }
-                    }
+                if ech_list.is_empty() {
+                    ffi::SSL_CTX_free(ctx);
+                    return Err("[ssl] Explicit ECH config list is empty (refusing cleartext SNI downgrade)".to_string());
+                }
+                let probe = ffi::SSL_new(ctx);
+                if probe.is_null() {
+                    let err = last_boring_error();
+                    ffi::SSL_CTX_free(ctx);
+                    return Err(format!("[ssl] Failed to allocate ECH validation probe: {err}"));
+                }
+                let ok = ffi::SSL_set1_ech_config_list(probe, ech_list.as_ptr(), ech_list.len());
+                ffi::SSL_free(probe);
+                if ok != 1 {
+                    let err = last_boring_error();
+                    ffi::SSL_CTX_free(ctx);
+                    return Err(format!("[ssl] Invalid ECH config list: {err}"));
                 }
             }
 
@@ -1102,19 +1109,18 @@ impl crypto::ClientConfig for BoringQuicClientConfig {
 
             let mut real_ech_set = false;
             if let Some(ref ech_list) = self.ech_config_list {
-                if !ech_list.is_empty() {
-                    if ffi::SSL_set1_ech_config_list(ssl, ech_list.as_ptr(), ech_list.len()) == 1 {
-                        real_ech_set = true;
-                    } else {
-                        ffi::SSL_set_ex_data(ssl, ex_data_idx(), ptr::null_mut());
-                        ffi::SSL_free(ssl);
-                        drop(Box::from_raw(state_raw));
-                        ffi::ERR_clear_error();
-                        return Err(ConnectError::InvalidServerName(
-                            "Invalid ECH config list (refusing cleartext SNI downgrade)".to_string(),
-                        ));
-                    }
+                if ech_list.is_empty()
+                    || ffi::SSL_set1_ech_config_list(ssl, ech_list.as_ptr(), ech_list.len()) != 1
+                {
+                    ffi::SSL_set_ex_data(ssl, ex_data_idx(), ptr::null_mut());
+                    ffi::SSL_free(ssl);
+                    drop(Box::from_raw(state_raw));
+                    ffi::ERR_clear_error();
+                    return Err(ConnectError::InvalidServerName(
+                        "Invalid or empty ECH config list (refusing cleartext SNI downgrade)".to_string(),
+                    ));
                 }
+                real_ech_set = true;
             }
             if !real_ech_set && self.ech_grease {
                 ffi::SSL_set_enable_ech_grease(ssl, 1);

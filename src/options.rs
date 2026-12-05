@@ -229,10 +229,12 @@ pub(crate) fn parse_tls_options_json(v: &Value) -> CoreResult<TlsOptions> {
         }
         b = b.alps_protocols(protos);
     }
-    if let Some(n) = obj.get("record_size_limit").and_then(Value::as_u64) {
-        let v = u16::try_from(n)
-            .map_err(|_| CoreError::value(format!("record_size_limit {n} out of u16 range")))?;
-        b = b.record_size_limit(v);
+    if let Some(v) = obj.get("record_size_limit").filter(|v| !v.is_null()) {
+        let n = v
+            .as_u64()
+            .and_then(|x| u16::try_from(x).ok())
+            .ok_or_else(|| CoreError::value("record_size_limit must be an integer in 0..=65535"))?;
+        b = b.record_size_limit(n);
     }
     if let Some(s) = obj.get("delegated_credentials").and_then(Value::as_str) {
         b = b.delegated_credentials(s.to_string());
@@ -287,8 +289,11 @@ pub(crate) fn parse_http2_options_json(v: &Value) -> CoreResult<(Http2Options, R
         .ok_or_else(|| CoreError::value("http2_options must be a JSON object"))?;
     let mut b = Http2Options::builder();
     let mut raw = RawHttp2Config::default();
-    if let Some(n) = obj.get("header_table_size").and_then(Value::as_u64) {
-        let v32 = u32::try_from(n).map_err(|_| CoreError::value("header_table_size out of u32 range"))?;
+    if let Some(v) = obj.get("header_table_size").filter(|v| !v.is_null()) {
+        let v32 = v
+            .as_u64()
+            .and_then(|x| u32::try_from(x).ok())
+            .ok_or_else(|| CoreError::value("header_table_size must be a u32 integer"))?;
         b = b.header_table_size(v32);
         raw.header_table_size = Some(v32);
     }
@@ -296,24 +301,42 @@ pub(crate) fn parse_http2_options_json(v: &Value) -> CoreResult<(Http2Options, R
         b = b.enable_push(x);
         raw.enable_push = Some(x);
     }
-    if let Some(n) = obj.get("max_concurrent_streams").and_then(Value::as_u64) {
-        let v32 = u32::try_from(n).map_err(|_| CoreError::value("max_concurrent_streams out of u32 range"))?;
+    if let Some(v) = obj.get("max_concurrent_streams").filter(|v| !v.is_null()) {
+        let v32 = v
+            .as_u64()
+            .and_then(|x| u32::try_from(x).ok())
+            .ok_or_else(|| CoreError::value("max_concurrent_streams must be a u32 integer"))?;
         b = b.max_concurrent_streams(v32);
         raw.max_concurrent_streams = Some(v32);
     }
-    if let Some(n) = obj.get("initial_window_size").and_then(Value::as_u64) {
-        let v32 = u32::try_from(n).map_err(|_| CoreError::value("initial_window_size out of u32 range"))?;
+    if let Some(v) = obj.get("initial_window_size").filter(|v| !v.is_null()) {
+        let v32 = v
+            .as_u64()
+            .and_then(|x| u32::try_from(x).ok())
+            .filter(|&x| x <= 0x7fff_ffff)
+            .ok_or_else(|| {
+                CoreError::value("initial_window_size must be a 31-bit integer (0..=2147483647, RFC 9113)")
+            })?;
         b = b.initial_window_size(v32);
         raw.initial_window_size = Some(v32);
     }
-    if let Some(n) = obj.get("initial_connection_window_size").and_then(Value::as_u64) {
-        let v32 = u32::try_from(n).map_err(|_| CoreError::value("initial_connection_window_size out of u32 range"))?;
+    if let Some(v) = obj.get("initial_connection_window_size").filter(|v| !v.is_null()) {
+        let v32 = v
+            .as_u64()
+            .and_then(|x| u32::try_from(x).ok())
+            .filter(|&x| x <= 0x7fff_ffff)
+            .ok_or_else(|| {
+                CoreError::value(
+                    "initial_connection_window_size must be a 31-bit integer (0..=2147483647, RFC 9113)",
+                )
+            })?;
         b = b.initial_connection_window_size(v32);
         raw.initial_connection_window_size = Some(v32);
     }
-    if let Some(n) = obj.get("max_frame_size").and_then(Value::as_u64) {
-        let v32 = u32::try_from(n)
-            .ok()
+    if let Some(v) = obj.get("max_frame_size").filter(|v| !v.is_null()) {
+        let v32 = v
+            .as_u64()
+            .and_then(|x| u32::try_from(x).ok())
             .filter(|&x| (16_384..=16_777_215).contains(&x))
             .ok_or_else(|| {
                 CoreError::value("max_frame_size must be between 16384 and 16777215 (RFC 9113)")
@@ -321,8 +344,11 @@ pub(crate) fn parse_http2_options_json(v: &Value) -> CoreResult<(Http2Options, R
         b = b.max_frame_size(v32);
         raw.max_frame_size = Some(v32);
     }
-    if let Some(n) = obj.get("max_header_list_size").and_then(Value::as_u64) {
-        let v32 = u32::try_from(n).map_err(|_| CoreError::value("max_header_list_size out of u32 range"))?;
+    if let Some(v) = obj.get("max_header_list_size").filter(|v| !v.is_null()) {
+        let v32 = v
+            .as_u64()
+            .and_then(|x| u32::try_from(x).ok())
+            .ok_or_else(|| CoreError::value("max_header_list_size must be a u32 integer"))?;
         b = b.max_header_list_size(v32);
         raw.max_header_list_size = Some(v32);
     }
@@ -334,9 +360,10 @@ pub(crate) fn parse_http2_options_json(v: &Value) -> CoreResult<(Http2Options, R
         b = b.no_rfc7540_priorities(x);
         raw.no_rfc7540_priorities = Some(x);
     }
-    if let Some(n) = obj.get("initial_stream_id").and_then(Value::as_u64) {
-        let v32 = u32::try_from(n)
-            .ok()
+    if let Some(v) = obj.get("initial_stream_id").filter(|v| !v.is_null()) {
+        let v32 = v
+            .as_u64()
+            .and_then(|x| u32::try_from(x).ok())
             .filter(|&x| x <= 0x7fff_ffff && (x & 1) == 1)
             .ok_or_else(|| {
                 CoreError::value("initial_stream_id must be an odd 31-bit integer (1..=2147483647)")
@@ -400,8 +427,8 @@ pub(crate) fn parse_http2_options_json(v: &Value) -> CoreResult<(Http2Options, R
         })?;
         let dep_id = match dep
             .get("stream_id")
-            .or_else(|| dep.get("dependency_id"))
             .filter(|v| !v.is_null())
+            .or_else(|| dep.get("dependency_id").filter(|v| !v.is_null()))
         {
             Some(v) => v
                 .as_u64()
@@ -541,8 +568,12 @@ pub(crate) fn parse_quic_options_json(v: &Value) -> CoreResult<QuicOptions> {
     if let Some(n) = obj.get("max_field_section_size").filter(|v| !v.is_null()) {
         let val = n
             .as_u64()
-            .filter(|&x| x >= 1024)
-            .ok_or_else(|| CoreError::value("quic_options.max_field_section_size must be an integer >= 1024"))?;
+            .filter(|&x| (1024..=((1u64 << 62) - 1)).contains(&x))
+            .ok_or_else(|| {
+                CoreError::value(
+                    "quic_options.max_field_section_size must be in 1024..=4611686018427387903 (QUIC VarInt)",
+                )
+            })?;
         q.max_field_section_size = Some(val);
     }
     if let Some(x) = obj.get("enable_datagram").filter(|v| !v.is_null()) {
@@ -729,9 +760,10 @@ pub(crate) fn parse_akamai_h2_to_http2_json(akamai_fp: &str) -> CoreResult<Map<S
         let conn_win = win_update
             .checked_add(65535)
             .and_then(|v| u32::try_from(v).ok())
+            .filter(|&x| x <= 0x7fff_ffff)
             .ok_or_else(|| {
                 CoreError::value(format!(
-                    "Akamai window update '{win_trim}' overflows u32 connection window"
+                    "Akamai window update '{win_trim}' exceeds 31-bit HTTP/2 connection window (RFC 9113)"
                 ))
             })?;
         opts.insert(
@@ -974,11 +1006,21 @@ pub(crate) fn parse_http2_options(
     }
     if let Some(v) = py_get_non_none(d, "initial_window_size")? {
         let val = v.extract::<u32>()?;
+        if val > 0x7fff_ffff {
+            return Err(PyValueError::new_err(
+                "http2_options.initial_window_size must be a 31-bit integer (0..=2147483647)",
+            ));
+        }
         b = b.initial_window_size(val);
         raw.initial_window_size = Some(val);
     }
     if let Some(v) = py_get_non_none(d, "initial_connection_window_size")? {
         let val = v.extract::<u32>()?;
+        if val > 0x7fff_ffff {
+            return Err(PyValueError::new_err(
+                "http2_options.initial_connection_window_size must be a 31-bit integer (0..=2147483647)",
+            ));
+        }
         b = b.initial_connection_window_size(val);
         raw.initial_connection_window_size = Some(val);
     }
@@ -1148,8 +1190,10 @@ pub(crate) fn parse_quic_options(d: &Bound<'_, PyDict>) -> PyResult<QuicOptions>
     }
     if let Some(v) = py_get_non_none(d, "max_field_section_size")? {
         let val = v.extract::<u64>()?;
-        if val < 1024 {
-            return Err(PyValueError::new_err("quic_options.max_field_section_size must be >= 1024"));
+        if !(1024..=((1u64 << 62) - 1)).contains(&val) {
+            return Err(PyValueError::new_err(
+                "quic_options.max_field_section_size must be in 1024..=4611686018427387903 (QUIC VarInt)",
+            ));
         }
         q.max_field_section_size = Some(val);
     }
@@ -1218,5 +1262,17 @@ mod tests {
         let (_, raw) = parse_http2_options_json(&ok_h2).unwrap();
         assert_eq!(raw.max_frame_size, Some(16384));
         assert_eq!(raw.initial_stream_id, Some(3));
+
+        // Third-pass bounds: 31-bit H2 windows, 62-bit QUIC VarInt, negative JSON integers, stream_id: null fallback
+        assert!(parse_http2_options_json(&json!({"initial_connection_window_size": 2_147_483_648u64})).is_err());
+        assert!(parse_http2_options_json(&json!({"initial_window_size": 2_147_483_648u64})).is_err());
+        assert!(parse_http2_options_json(&json!({"max_frame_size": -1})).is_err());
+        assert!(parse_akamai_h2_to_http2_json("1:65536|2147483647|0|m,a,s,p").is_err());
+        assert!(parse_quic_options_json(&json!({"max_field_section_size": 1u64 << 62})).is_err());
+        let (_, dep_raw) = parse_http2_options_json(
+            &json!({"headers_stream_dependency": {"stream_id": null, "dependency_id": 3}}),
+        )
+        .unwrap();
+        assert_eq!(dep_raw.headers_stream_dependency.unwrap().0, 3);
     }
 }

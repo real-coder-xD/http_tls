@@ -854,7 +854,7 @@ impl NativeSession {
                 emulation: resolved.emulation,
                 ua_override: resolved.ua_override,
                 sec_ch_ua_override: resolved.sec_ch_ua_override,
-                impersonate: cfg.impersonate,
+                impersonate: resolved.canonical_name,
             }),
             default_headers,
             header_order: cfg.header_order,
@@ -1018,7 +1018,7 @@ impl NativeSession {
         Ok(client)
     }
 
-    fn prepare_core(&self, req: &RequestInput) -> CoreResult<RequestBuilder> {
+    fn prepare_core(&self, req: &RequestInput) -> CoreResult<PreparedWreq> {
         let m = Method::from_str(&req.method.to_uppercase())
             .map_err(|e| CoreError::value(format!("Invalid HTTP method: {e}")))?;
 
@@ -1037,29 +1037,41 @@ impl NativeSession {
         let use_verify = req.verify.unwrap_or(self.verify);
         let client = self.client_for(use_verify, req.ca_bundle.as_deref())?;
 
-        let mut rb = client.request(m, uri_str);
+        let eff_redirects = req.allow_redirects.unwrap_or(self.follow_redirects);
+        let use_cookie_redir = !req.cookies.is_empty() && eff_redirects && req.files.is_empty();
 
-        if let Some(t) = req.timeout {
-            rb = rb.timeout(safe_duration(t, 0.05, 86_400.0));
+        let mut rb = client.request(m.clone(), uri_str);
+
+        let req_timeout = req.timeout.map(|t| safe_duration(t, 0.05, 86_400.0));
+        if let Some(t) = req_timeout {
+            rb = rb.timeout(t);
         }
-        if let Some(redir) = req.allow_redirects {
+        if use_cookie_redir {
+            rb = rb.redirect(Policy::none());
+        } else if let Some(redir) = req.allow_redirects {
             rb = rb.redirect(if redir {
                 Policy::limited(self.max_redirects)
             } else {
                 Policy::none()
             });
         }
-        if let Some(ref p) = req.proxy {
+        let req_proxy = if let Some(ref p) = req.proxy {
             let px = Proxy::all(p.as_str()).map_err(|e| {
                 CoreError::value(format!("Invalid proxy '{p}': {}", error_chain(&e)))
             })?;
-            rb = rb.proxy(px);
-        }
-        if let Some(ref la) = req.local_address {
+            rb = rb.proxy(px.clone());
+            Some(px)
+        } else {
+            None
+        };
+        let req_local_addr = if let Some(ref la) = req.local_address {
             let ip = IpAddr::from_str(la)
                 .map_err(|e| CoreError::value(format!("Invalid local_address '{la}': {e}")))?;
             rb = rb.local_address(ip);
-        }
+            Some(ip)
+        } else {
+            None
+        };
 
         let (ua_ov, ch_ov) = if let Some(ref preset) = req.impersonate {
             let res = resolve_emulation(preset);
@@ -1145,12 +1157,18 @@ impl NativeSession {
                 }
             }
         }
+        if !req.files.is_empty() {
+            // Strip any pre-existing Content-Type so `wreq::RequestBuilder::multipart` sets
+            // `multipart/form-data; boundary=...` instead of keeping a stale header.
+            req_hdrs.remove(wreq::header::CONTENT_TYPE);
+        }
         if !req_hdrs.is_empty() {
             // `RequestBuilder::headers()` replaces matching preset/default headers
             // instead of appending duplicates (unlike `RequestBuilder::header()`).
             rb = rb.headers(req_hdrs);
         }
 
+        let mut body_for_redir: Option<Vec<u8>> = None;
         if !req.files.is_empty() {
             let mut form = Form::new();
             for (field, filename, payload, mime) in &req.files {
@@ -1167,15 +1185,62 @@ impl NativeSession {
             }
             rb = rb.multipart(form);
         } else if let Some(ref body) = req.data {
+            if use_cookie_redir {
+                body_for_redir = Some(body.clone());
+            }
             rb = rb.body(body.clone());
         } else if let Some(ref j) = req.json {
             if !has_caller_ct {
                 rb = rb.header(wreq::header::CONTENT_TYPE, "application/json");
             }
+            if use_cookie_redir {
+                body_for_redir = Some(j.as_bytes().to_vec());
+            }
             rb = rb.body(j.clone());
         }
 
-        Ok(rb)
+        if use_cookie_redir {
+            let mut base_hdrs: Vec<(String, String)> = Vec::new();
+            if !has_caller_ua {
+                if let Some(ua) = ua_ov {
+                    base_hdrs.push(("user-agent".to_string(), ua));
+                }
+            }
+            if !has_caller_ch {
+                if let Some(ch) = ch_ov {
+                    base_hdrs.push(("sec-ch-ua".to_string(), ch));
+                }
+            }
+            if req.data.is_none() && req.json.is_some() && !has_caller_ct {
+                base_hdrs.push(("content-type".to_string(), "application/json".to_string()));
+            }
+            for (k, v) in &req.headers {
+                base_hdrs.push((k.clone(), v.clone()));
+            }
+            let def_cookie = self
+                .default_headers
+                .get(wreq::header::COOKIE)
+                .and_then(|v| v.to_str().ok())
+                .map(ToString::to_string);
+            Ok(PreparedWreq::CookieRedirect(Box::new(WreqCookieRedirect {
+                first: rb,
+                client,
+                method: m.as_str().to_string(),
+                url: final_url,
+                headers: base_hdrs,
+                default_cookie: def_cookie,
+                per_req_cookies: req.cookies.clone(),
+                body: body_for_redir,
+                timeout: req_timeout,
+                proxy: req_proxy,
+                local_address: req_local_addr,
+                header_order: req.header_order.clone(),
+                impersonate: req.impersonate.clone(),
+                max_redirects: self.max_redirects,
+            })))
+        } else {
+            Ok(PreparedWreq::Direct(rb))
+        }
     }
 
     fn prepare_h3_core(
@@ -1247,7 +1312,7 @@ impl NativeSession {
 
         let (preset_name, ua_ov, ch_ov) = if let Some(ref preset) = req.impersonate {
             let res = resolve_emulation(preset);
-            (preset.clone(), res.ua_override, res.sec_ch_ua_override)
+            (res.canonical_name, res.ua_override, res.sec_ch_ua_override)
         } else {
             let st = self.emu_state.lock().unwrap_or_else(|p| p.into_inner());
             (
@@ -1501,8 +1566,34 @@ impl NativeSession {
                 .and_then(|s| s.local_address)
                 .or_else(|| tcp_ech_spec.as_ref().and_then(|s| s.local_address))
                 .or(self.local_address);
+            #[cfg(any(
+                target_os = "android",
+                target_os = "fuchsia",
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "tvos",
+                target_os = "watchos",
+                target_os = "visionos",
+                target_os = "freebsd",
+            ))]
+            let has_interface = self.interface.is_some();
+            #[cfg(not(any(
+                target_os = "android",
+                target_os = "fuchsia",
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "tvos",
+                target_os = "watchos",
+                target_os = "visionos",
+                target_os = "freebsd",
+            )))]
+            let has_interface = false;
             let same_as_session = eff_proxy == self.default_proxy.as_deref()
-                && eff_local == self.local_address;
+                && eff_local == self.local_address
+                && self.local_address.is_none()
+                && !has_interface;
             if same_as_session {
                 if let Some(ref doh) = self.doh_resolver {
                     return Ok(Some(doh.client().clone()));
@@ -1757,9 +1848,26 @@ impl NativeSession {
         domain: Option<&str>,
         path: Option<&str>,
     ) {
-        let dom_filter = domain.map(|d| d.trim().trim_start_matches('.').to_ascii_lowercase());
+        fn norm_cookie_host(raw: &str) -> String {
+            let s = raw.trim().trim_start_matches('.');
+            let clean = if let Some(rest) = s.strip_prefix('[') {
+                rest.split(']').next().unwrap_or(rest)
+            } else if s.parse::<IpAddr>().is_ok() {
+                s
+            } else if let Some((h, p)) = s.rsplit_once(':') {
+                if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) {
+                    h
+                } else {
+                    s
+                }
+            } else {
+                s
+            };
+            clean.to_ascii_lowercase()
+        }
+        let dom_filter = domain.map(norm_cookie_host);
         let path_filter = path.map(|p| p.trim().to_string());
-        let targets: Vec<(String, String, String, bool)> = self
+        let targets: Vec<(String, String, String)> = self
             .jar
             .get_all()
             .filter_map(|c| {
@@ -1773,7 +1881,7 @@ impl NativeSession {
                     .unwrap_or_default();
                 let cpath = c.path().unwrap_or("/").to_string();
                 if let Some(ref df) = dom_filter {
-                    if !df.is_empty() && dom.trim_start_matches('.').to_ascii_lowercase() != *df {
+                    if !df.is_empty() && norm_cookie_host(&dom) != *df {
                         return None;
                     }
                 }
@@ -1782,16 +1890,12 @@ impl NativeSession {
                         return None;
                     }
                 }
-                Some((c.name().to_string(), dom, cpath, c.secure()))
+                Some((c.name().to_string(), dom, cpath))
             })
             .collect();
 
-        for (cname, dom, cpath, secure) in targets {
-            let clean_dom = dom
-                .trim()
-                .trim_start_matches('.')
-                .trim_start_matches('[')
-                .trim_end_matches(']');
+        for (cname, dom, cpath) in targets {
+            let clean_dom = norm_cookie_host(&dom);
             if clean_dom.is_empty() {
                 continue;
             }
@@ -1800,13 +1904,12 @@ impl NativeSession {
             } else {
                 format!("/{cpath}")
             };
-            let scheme = if secure { "https" } else { "http" };
             let host_part = if clean_dom.contains(':') {
                 format!("[{clean_dom}]")
             } else {
-                clean_dom.to_string()
+                clean_dom
             };
-            let uri = format!("{scheme}://{host_part}{norm_path}");
+            let uri = format!("https://{host_part}{norm_path}");
             self.jar.remove(cname, &uri);
         }
     }
@@ -1822,7 +1925,7 @@ impl NativeSession {
             st.emulation = resolved.emulation;
             st.ua_override = resolved.ua_override;
             st.sec_ch_ua_override = resolved.sec_ch_ua_override;
-            st.impersonate = preset.to_string();
+            st.impersonate = resolved.canonical_name;
         }
         let mut cache = self.clients.lock().unwrap_or_else(|p| p.into_inner());
         cache.clear();
@@ -1850,8 +1953,177 @@ impl NativeSession {
 
 impl Drop for NativeSession {
     fn drop(&mut self) {
-        self.close_core();
+        let mut cache = self.clients.lock().unwrap_or_else(|p| p.into_inner());
+        cache.clear();
+        self.ech_doh_clients
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        // If active `NativeStream`s still hold a clone of `h3_pool`, let `H3PoolInner::drop`
+        // tear down the QUIC endpoints cleanly once the last stream closes.
+        if Arc::strong_count(&self.h3_pool) == 1 {
+            clear_h3_pool_sync(&self.h3_pool);
+        }
+        self.ticket_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
     }
+}
+
+struct WreqCookieRedirect {
+    first: RequestBuilder,
+    client: Client,
+    method: String,
+    url: url::Url,
+    headers: Vec<(String, String)>,
+    default_cookie: Option<String>,
+    per_req_cookies: Vec<(String, String)>,
+    body: Option<Vec<u8>>,
+    timeout: Option<Duration>,
+    proxy: Option<Proxy>,
+    local_address: Option<IpAddr>,
+    header_order: Option<Vec<String>>,
+    impersonate: Option<String>,
+    max_redirects: usize,
+}
+
+#[allow(clippy::large_enum_variant)]
+enum PreparedWreq {
+    Direct(RequestBuilder),
+    CookieRedirect(Box<WreqCookieRedirect>),
+}
+
+async fn send_wreq_with_cookie_redirects(
+    ctx: WreqCookieRedirect,
+    jar: &Arc<Jar>,
+) -> CoreResult<(wreq::Response, Vec<HistoryTuple>)> {
+    let WreqCookieRedirect {
+        first,
+        client,
+        mut method,
+        mut url,
+        mut headers,
+        default_cookie,
+        mut per_req_cookies,
+        mut body,
+        timeout,
+        proxy,
+        local_address,
+        header_order,
+        impersonate,
+        max_redirects,
+    } = ctx;
+
+    let mut history: Vec<HistoryTuple> = Vec::new();
+    let mut resp = first.send().await.map_err(net_err)?;
+
+    for hop in 0..=max_redirects {
+        let status = resp.status().as_u16();
+        let is_redir = matches!(status, 301 | 302 | 303 | 307 | 308);
+        if !is_redir {
+            return Ok((resp, history));
+        }
+        let Some(loc) = resp
+            .headers()
+            .get(wreq::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .map(ToString::to_string)
+        else {
+            return Ok((resp, history));
+        };
+        if hop >= max_redirects {
+            return Err(CoreError::runtime(format!(
+                "[redirect] Too many redirects (max {max_redirects})"
+            )));
+        }
+        let next_url = url
+            .join(&loc)
+            .map_err(|e| CoreError::value(format!("Invalid redirect URL '{loc}': {e}")))?;
+        history.push((
+            status,
+            url.to_string(),
+            next_url.to_string(),
+            collect_headers(resp.headers()),
+        ));
+        let stripped_body =
+            status == 303 || ((status == 301 || status == 302) && method == "POST");
+        if stripped_body {
+            if method != "HEAD" {
+                method = "GET".to_string();
+            }
+            body = None;
+        }
+        let same_origin = url.scheme().eq_ignore_ascii_case(next_url.scheme())
+            && url.host_str().map(str::to_ascii_lowercase)
+                == next_url.host_str().map(str::to_ascii_lowercase)
+            && url.port_or_known_default() == next_url.port_or_known_default();
+        if !same_origin {
+            per_req_cookies.clear();
+        }
+        sanitize_redirect_headers(&mut headers, &url, &next_url, stripped_body);
+        url = next_url;
+
+        let m = Method::from_str(&method)
+            .map_err(|e| CoreError::value(format!("Invalid HTTP method: {e}")))?;
+        let mut rb = client.request(m, url.as_str()).redirect(Policy::none());
+        if let Some(t) = timeout {
+            rb = rb.timeout(t);
+        }
+        if let Some(ref px) = proxy {
+            rb = rb.proxy(px.clone());
+        }
+        if let Some(ip) = local_address {
+            rb = rb.local_address(ip);
+        }
+        if let Some(ref preset) = impersonate {
+            rb = rb.emulation(resolve_emulation(preset).emulation);
+        }
+        if let Some(ref order) = header_order {
+            rb = rb.orig_headers(build_orig_headers(order));
+        }
+
+        let mut hdr_map = HeaderMap::new();
+        for (k, v) in &headers {
+            if let (Ok(hn), Ok(hv)) = (HeaderName::from_str(k), HeaderValue::from_str(v)) {
+                hdr_map.insert(hn, hv);
+            }
+        }
+        if !per_req_cookies.is_empty() {
+            let mut merged_cookie = jar
+                .matches(url.as_str())
+                .map(|c| format!("{}={}", c.name(), c.value()))
+                .collect::<Vec<_>>()
+                .join("; ");
+            if let Some(caller_c) = hdr_map
+                .get(wreq::header::COOKIE)
+                .and_then(|v| v.to_str().ok())
+            {
+                merged_cookie = h3_transport::merge_cookie_header_values(&merged_cookie, caller_c);
+            } else if let Some(ref def_c) = default_cookie {
+                merged_cookie = h3_transport::merge_cookie_header_values(&merged_cookie, def_c);
+            }
+            let per_req: String = per_req_cookies
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            merged_cookie = h3_transport::merge_cookie_header_values(&merged_cookie, &per_req);
+            if !merged_cookie.is_empty() {
+                if let Ok(hv) = HeaderValue::from_str(&merged_cookie) {
+                    hdr_map.insert(wreq::header::COOKIE, hv);
+                }
+            }
+        }
+        if !hdr_map.is_empty() {
+            rb = rb.headers(hdr_map);
+        }
+        if let Some(ref b) = body {
+            rb = rb.body(b.clone());
+        }
+        resp = rb.send().await.map_err(net_err)?;
+    }
+    Err(CoreError::runtime("[redirect] Too many redirects"))
 }
 
 fn tcp_ech_outcome_to_response(out: tcp_ech::TcpEchOutcome, jar: &Arc<Jar>) -> NativeResponse {
@@ -1878,7 +2150,7 @@ fn tcp_ech_outcome_to_response(out: tcp_ech::TcpEchOutcome, jar: &Arc<Jar>) -> N
 
 #[allow(clippy::too_many_arguments)]
 async fn finish_dual_response(
-    rb: RequestBuilder,
+    rb: PreparedWreq,
     h3_spec: Option<H3RequestSpec>,
     tcp_ech_spec: Option<tcp_ech::TcpEchSpec>,
     jar: Arc<Jar>,
@@ -1910,7 +2182,7 @@ async fn finish_dual_response(
         .await
         {
             Ok(resp) => return Ok(resp),
-            Err(e) if strict => return Err(e),
+            Err(e) if strict || e.message().starts_with("[redirect_hop]") => return Err(e),
             Err(e) => {
                 if explicit_ech {
                     last_ech_err = Some(e);
@@ -1930,7 +2202,9 @@ async fn finish_dual_response(
         .await
         {
             Ok(out) => return Ok(tcp_ech_outcome_to_response(out, &jar)),
-            Err(e) if explicit_ech => return Err(CoreError::runtime(e)),
+            Err(e) if explicit_ech || e.starts_with("[redirect_hop]") => {
+                return Err(CoreError::runtime(e))
+            }
             Err(_) => {}
         }
     } else if let Some(e) = last_ech_err {
@@ -1941,7 +2215,7 @@ async fn finish_dual_response(
 
 #[allow(clippy::too_many_arguments)]
 async fn start_dual_stream(
-    rb: RequestBuilder,
+    rb: PreparedWreq,
     h3_spec: Option<H3RequestSpec>,
     tcp_ech_spec: Option<tcp_ech::TcpEchSpec>,
     jar: Arc<Jar>,
@@ -1973,7 +2247,7 @@ async fn start_dual_stream(
         .await
         {
             Ok(stream) => return Ok(stream),
-            Err(e) if strict => return Err(e),
+            Err(e) if strict || e.message().starts_with("[redirect_hop]") => return Err(e),
             Err(e) => {
                 if explicit_ech {
                     last_ech_err = Some(e);
@@ -2015,7 +2289,9 @@ async fn start_dual_stream(
                     inner: Arc::new(tokio::sync::Mutex::new(Some(stream))),
                 });
             }
-            Err(e) if explicit_ech => return Err(CoreError::runtime(e)),
+            Err(e) if explicit_ech || e.starts_with("[redirect_hop]") => {
+                return Err(CoreError::runtime(e))
+            }
             Err(_) => {}
         }
     } else if let Some(e) = last_ech_err {
@@ -2024,15 +2300,21 @@ async fn start_dual_stream(
     start_stream(rb, jar).await
 }
 
-async fn finish_response(rb: RequestBuilder, jar: Arc<Jar>) -> CoreResult<NativeResponse> {
+async fn finish_response(rb: PreparedWreq, jar: Arc<Jar>) -> CoreResult<NativeResponse> {
     let start = Instant::now();
-    let resp = rb.send().await.map_err(net_err)?;
+    let (resp, history) = match rb {
+        PreparedWreq::Direct(builder) => {
+            let r = builder.send().await.map_err(net_err)?;
+            let h = collect_history(&r);
+            (r, h)
+        }
+        PreparedWreq::CookieRedirect(ctx) => send_wreq_with_cookie_redirects(*ctx, &jar).await?,
+    };
     let status_code = resp.status().as_u16();
     let http_version = version_str(resp.version());
     let final_url = resp.uri().to_string();
     let remote_addr = resp.remote_addr().map(|a| a.to_string());
     let peer_certificate = extract_peer_cert(&resp);
-    let history = collect_history(&resp);
     let hdrs = resp.headers().clone();
     let bytes = resp.bytes().await.map_err(net_err)?;
     let elapsed = start.elapsed().as_secs_f64();
@@ -2056,16 +2338,22 @@ async fn finish_response(rb: RequestBuilder, jar: Arc<Jar>) -> CoreResult<Native
     })
 }
 
-async fn start_stream(rb: RequestBuilder, jar: Arc<Jar>) -> CoreResult<NativeStream> {
+async fn start_stream(rb: PreparedWreq, jar: Arc<Jar>) -> CoreResult<NativeStream> {
     let start = Instant::now();
-    let resp = rb.send().await.map_err(net_err)?;
+    let (resp, history) = match rb {
+        PreparedWreq::Direct(builder) => {
+            let r = builder.send().await.map_err(net_err)?;
+            let h = collect_history(&r);
+            (r, h)
+        }
+        PreparedWreq::CookieRedirect(ctx) => send_wreq_with_cookie_redirects(*ctx, &jar).await?,
+    };
     let elapsed = start.elapsed().as_secs_f64();
     let status_code = resp.status().as_u16();
     let http_version = version_str(resp.version());
     let final_url = resp.uri().to_string();
     let remote_addr = resp.remote_addr().map(|a| a.to_string());
     let peer_certificate = extract_peer_cert(&resp);
-    let history = collect_history(&resp);
     let hdrs = resp.headers().clone();
     let encoding = charset_of(&hdrs)
         .map(|e| e.name().to_ascii_lowercase())
@@ -2644,6 +2932,7 @@ impl NativeSession {
             let d = item.downcast::<PyDict>()?;
             let method: String = d
                 .get_item("method")?
+                .filter(|v| !v.is_none())
                 .map(|v| v.extract())
                 .transpose()?
                 .unwrap_or_else(|| "GET".to_string());

@@ -144,7 +144,10 @@ def _proxy_has_auth(proxy: Optional[str]) -> bool:
 
 
 def _format_playwright_proxy(proxy: str) -> Dict[str, str]:
-    parsed = urlparse(proxy)
+    raw = proxy.strip()
+    if "://" not in raw:
+        raw = f"http://{raw}"
+    parsed = urlparse(raw)
     scheme = (parsed.scheme or "http").lower()
     if scheme == "socks5h":
         scheme = "socks5"
@@ -304,7 +307,13 @@ class _SingleflightCoordinator:
             with self._lock:
                 self._inflight.pop(key, None)
             if not leader_fut.done():
-                leader_fut.set_exception(exc)
+                # Never propagate leader's CancelledError directly into unrelated waiters (it bypasses `except Exception:`).
+                propagated: BaseException = (
+                    RuntimeError("Singleflight leader cancelled")
+                    if isinstance(exc, asyncio.CancelledError)
+                    else exc
+                )
+                leader_fut.set_exception(propagated)
             raise
 
     async def execute_async(
@@ -369,7 +378,13 @@ class _SingleflightCoordinator:
             with self._lock:
                 self._inflight.pop(key, None)
             if not leader_fut.done():
-                leader_fut.set_exception(exc)
+                # Never propagate leader's CancelledError directly into unrelated waiters (it bypasses `except Exception:`).
+                propagated: BaseException = (
+                    RuntimeError("Singleflight leader cancelled")
+                    if isinstance(exc, asyncio.CancelledError)
+                    else exc
+                )
+                leader_fut.set_exception(propagated)
             raise
 
 
@@ -694,9 +709,16 @@ class BestDriverSolver:
                 return base_b, bool(eff_proxy)
 
         existing = self._warm_browsers.get(proxy_key)
-        if existing is not None and await existing.is_alive():
-            self._warm_browsers.move_to_end(proxy_key)
-            return existing, False
+        if existing is not None:
+            if await existing.is_alive():
+                self._warm_browsers.move_to_end(proxy_key)
+                return existing, False
+            # Remove dead browser before enforcing capacity so we never evict a healthy sibling.
+            self._warm_browsers.pop(proxy_key, None)
+            try:
+                await existing.stop()
+            except Exception:
+                pass
 
         while len(self._warm_browsers) >= self.max_warm_browsers:
             _old_key, old_b = self._warm_browsers.popitem(last=False)

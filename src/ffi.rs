@@ -340,24 +340,23 @@ fn load_pem_bytes(
     Ok(None)
 }
 
+fn opt_bool_alias(obj: &Map<String, Value>, primary: &str, fallback: &str) -> Option<bool> {
+    obj.get(primary)
+        .filter(|v| !v.is_null())
+        .or_else(|| obj.get(fallback).filter(|v| !v.is_null()))
+        .and_then(Value::as_bool)
+}
+
 fn parse_session_config_json(obj: &Map<String, Value>) -> CoreResult<SessionConfig> {
     let impersonate = opt_string(obj, "impersonate").unwrap_or_else(|| "chrome_149".to_string());
     let timeout = obj.get("timeout").and_then(Value::as_f64).unwrap_or(30.0);
-    let follow_redirects = obj
-        .get("follow_redirects")
-        .or_else(|| obj.get("allow_redirects"))
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
+    let follow_redirects = opt_bool_alias(obj, "follow_redirects", "allow_redirects").unwrap_or(true);
     let max_redirects = obj
         .get("max_redirects")
         .and_then(Value::as_u64)
         .unwrap_or(10)
         .min(100) as usize;
-    let verify_ssl = obj
-        .get("verify")
-        .or_else(|| obj.get("verify_ssl"))
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
+    let verify_ssl = opt_bool_alias(obj, "verify", "verify_ssl").unwrap_or(true);
     let proxy = opt_string(obj, "proxy");
     let headers = str_map_pairs(obj.get("headers"))?;
     let header_order = opt_str_vec(obj, "header_order")?;
@@ -523,24 +522,36 @@ fn parse_request_input_json(obj: &Map<String, Value>) -> CoreResult<(RequestInpu
     let mut headers = str_map_pairs(obj.get("headers"))?;
     let cookies = str_map_pairs(obj.get("cookies"))?;
 
+    let mut files = parse_files_json(obj.get("files"))?;
     let data = if let Some(b64) = opt_string(obj, "body_base64") {
         Some(b64_decode(&b64)?)
     } else if let Some(form_val) = obj.get("form").filter(|v| !v.is_null()) {
         let pairs = str_map_pairs(Some(form_val))?;
-        let mut ser = url::form_urlencoded::Serializer::new(String::new());
-        for (k, v) in pairs {
-            ser.append_pair(&k, &v);
+        if !files.is_empty() {
+            // Combine `form` fields into multipart parts when `files` are also present.
+            let mut combined = Vec::with_capacity(pairs.len() + files.len());
+            for (k, v) in pairs {
+                combined.push((k, None, v.into_bytes(), None));
+            }
+            combined.append(&mut files);
+            files = combined;
+            None
+        } else {
+            let mut ser = url::form_urlencoded::Serializer::new(String::new());
+            for (k, v) in pairs {
+                ser.append_pair(&k, &v);
+            }
+            if !headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+            {
+                headers.push((
+                    "Content-Type".to_string(),
+                    "application/x-www-form-urlencoded".to_string(),
+                ));
+            }
+            Some(ser.finish().into_bytes())
         }
-        if !headers
-            .iter()
-            .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-        {
-            headers.push((
-                "Content-Type".to_string(),
-                "application/x-www-form-urlencoded".to_string(),
-            ));
-        }
-        Some(ser.finish().into_bytes())
     } else {
         opt_string(obj, "body")
             .or_else(|| opt_string(obj, "data"))
@@ -553,7 +564,6 @@ fn parse_request_input_json(obj: &Map<String, Value>) -> CoreResult<(RequestInpu
         Some(other) => Some(other.to_string()),
     };
 
-    let files = parse_files_json(obj.get("files"))?;
     let ca_bundle = load_pem_bytes(
         obj,
         "ca_bundle_pem",
@@ -580,14 +590,8 @@ fn parse_request_input_json(obj: &Map<String, Value>) -> CoreResult<(RequestInpu
         files,
         timeout: obj.get("timeout").and_then(Value::as_f64),
         proxy: opt_string(obj, "proxy"),
-        allow_redirects: obj
-            .get("allow_redirects")
-            .or_else(|| obj.get("follow_redirects"))
-            .and_then(Value::as_bool),
-        verify: obj
-            .get("verify")
-            .or_else(|| obj.get("verify_ssl"))
-            .and_then(Value::as_bool),
+        allow_redirects: opt_bool_alias(obj, "allow_redirects", "follow_redirects"),
+        verify: opt_bool_alias(obj, "verify", "verify_ssl"),
         ca_bundle,
         header_order: opt_str_vec(obj, "header_order")?,
         impersonate: opt_string(obj, "impersonate"),
@@ -943,9 +947,8 @@ pub unsafe fn capi_set_cookies(request_json: *const c_char) -> *mut c_char {
                     let path = opt_string(c, "path").filter(|s| !s.trim().is_empty());
                     let secure = c.get("secure").and_then(Value::as_bool).unwrap_or(false);
                     let http_only = c.get("http_only").and_then(Value::as_bool).unwrap_or(false);
-                    let entry_url = opt_string(c, "url")
-                        .filter(|s| !s.trim().is_empty())
-                        .or_else(|| top_url.clone());
+                    let explicit_entry_url = opt_string(c, "url").filter(|s| !s.trim().is_empty());
+                    let entry_url = explicit_entry_url.clone().or_else(|| top_url.clone());
 
                     if let Some(ref dom) = domain {
                         let clean_dom = dom.trim().trim_start_matches('.');
@@ -988,7 +991,7 @@ pub unsafe fn capi_set_cookies(request_json: *const c_char) -> *mut c_char {
                                 clean_host.to_string()
                             };
                             let synth_url = format!("https://{host_part}{cpath}");
-                            let u = match entry_url {
+                            let u = match explicit_entry_url {
                                 Some(eu)
                                     if !secure
                                         || eu.to_ascii_lowercase().starts_with("https://") =>
@@ -1386,10 +1389,7 @@ pub unsafe fn capi_ws_connect(request_json: *const c_char) -> *mut c_char {
             opt_string(&obj, "url").ok_or_else(|| CoreError::value("ws_connect requires 'url'"))?;
         let headers = str_map_pairs(obj.get("headers"))?;
         let proxy = opt_string(&obj, "proxy");
-        let verify = obj
-            .get("verify")
-            .or_else(|| obj.get("verify_ssl"))
-            .and_then(Value::as_bool);
+        let verify = opt_bool_alias(&obj, "verify", "verify_ssl");
         let timeout = obj.get("timeout").and_then(Value::as_f64);
         let ca_bundle = load_pem_bytes(
             &obj,
