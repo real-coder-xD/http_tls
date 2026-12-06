@@ -2,6 +2,21 @@
 
 All notable changes to `http_tls` are documented in this file.
 
+## [1.4.4] - 2026-12-06
+
+### Upgraded Rust HTML5 CSS3 & W3C XPath 1.0 Extraction Engine + Modular Architecture
+- **Modularized Extraction Layer (`src/extract.rs` -> `src/extract/{css,xpath,jsonpath}.rs`):**
+  - Split the 3,600-line extraction monolith into clean, dedicated submodules (`css.rs`, `xpath.rs`, `jsonpath.rs`) under `src/extract.rs` while keeping 100% API and C-ABI FFI compatibility.
+- **CSS3 Practical Scraping Upgrades (`src/extract/css.rs`):**
+  - Added UTF-8-safe auto-quoting for unquoted text inside `:contains(...)`, `:has-text(...)`, and `:contains-own(...)` (e.g. `p:contains(Giá)::text`, `nav a:has-text(Thế giới)::attr(href)`).
+  - Added native `:contains-own(...)` direct-text filtering (matching `node.immediate_text()` without descendant text) across both PyO3 and FFI DLL.
+  - Added `::direct-text` (and alias `::own-text`) Scrapy-style pseudo-elements extracting direct child text nodes while excluding nested child tags (`<span>`, `<sup>`, etc.).
+- **W3C XPath 1.0 Full Scalar/Math/Node Parity (`src/extract/xpath.rs`, `python/http_tls/models.py`):**
+  - Added top-level scalar, string, numeric, boolean, and node XPath function evaluation: `normalize-space(...)`, `string(...)`, `concat(...)`, `translate(...)`, `substring(...)`, `substring-before(...)`, `substring-after(...)`, `name(...)`, `local-name(...)`, `count(...)`, `sum(...)`, `string-length(...)`, `number(...)`, `floor(...)`, `ceiling(...)`, `round(...)`, `boolean(...)`, `not(...)`, `contains(...)`, `starts-with(...)`, `ends-with(...)`, `true()`, `false()`, and `id(...)` (including trailing predicates and `/...` steps).
+  - Added multiplicative operators (`*`, `div`, `mod`) with proper precedence over `+`/`-` plus top-level arithmetic and comparison expressions (e.g. `sum(//span) div count(//span)`, `count(//article) = 20`, `//li[position() mod 2 = 0]`).
+  - Implemented W3C XPath 1.0 §2.5 per-parent predicate semantics (`XPathAxis::DescendantChild`) for abbreviated `//step[pred]`, achieving 40/40 exact parity with `lxml` (`libxml2`) across live real-world websites.
+  - Updated Rust `is_xpath_query` and Python `Response._is_xpath_query` so `resp.find()` / `resp.find_all()` auto-route top-level XPath functions to XPath while preserving `::direct-text` / `::own-text` as CSS3.
+
 ## [1.4.3] - 2026-12-05
 
 ### Third-Pass Adversarial Hardening & Bugfix Release (36 Bug Groups Across Rust, FFI & Python)

@@ -1381,5 +1381,62 @@ def test_third_pass_bugfix_regressions(http_server, tmp_path):
     asyncio.run(_check_sf_leader_cancel())
 
 
+def test_fourth_pass_xpath_css_upgrades():
+    from http_tls import Response
+
+    html = """<html><body>
+        <h1>  HELLO   World  </h1>
+        <p class="price">Giá: 199k</p>
+        <p class="promo">Sale 50%</p>
+        <div class="parent">Direct<span>Nested</span>End</div>
+        <div id="box"><span>FoundById</span></div>
+        <a href="/buy">Buy</a>
+        <ul>
+            <li data-n="10">One</li>
+            <li data-n="20">Two</li>
+            <li data-n="30">Three</li>
+            <li data-n="40">Four</li>
+        </ul>
+    </body></html>"""
+    resp = Response(200, {"Content-Type": "text/html; charset=utf-8"}, "https://shop.test/", text=html)
+
+    # 1. CSS3 auto-quoting for :contains(...) / :has-text(...) / :contains-own(...)
+    assert resp.css("p:contains(Giá)::text") == ["Giá: 199k"]
+    assert resp.css("p:has-text(Sale)::text") == ["Sale 50%"]
+    assert resp.css("div:contains-own(Direct)::direct-text") == ["DirectEnd"]
+    assert resp.css("div:contains-own(Nested)::direct-text") == []
+
+    # 2. CSS3 ::direct-text and ::own-text pseudo-elements + auto-routing in find()
+    assert resp.css("div.parent::direct-text") == ["DirectEnd"]
+    assert resp.css("div.parent::own-text") == ["DirectEnd"]
+    assert resp.find("div.parent::direct-text") == "DirectEnd"
+    assert resp.find("div.parent::own-text") == "DirectEnd"
+
+    # 3. Top-level XPath scalar/string/math/boolean/id() functions + top-level arithmetic/comparison
+    assert resp.xpath("normalize-space(//h1)") == ["HELLO World"]
+    assert resp.find("normalize-space(//h1)") == "HELLO World"
+    assert resp.xpath("count(//li)") == [4]
+    assert resp.find("count(//li)") == 4
+    assert resp.xpath("sum(//li/@data-n)") == [100]
+    assert resp.find("sum(//li/@data-n) div count(//li)") == 25
+    assert resp.find("count(//li) = 4") is True
+    assert resp.xpath("concat('https://shop.test', //a/@href)") == ["https://shop.test/buy"]
+    assert resp.xpath("translate(normalize-space(//h1), 'HELLO', 'hello')") == ["hello World"]
+    assert resp.xpath("substring(normalize-space(//h1), 7, 5)") == ["World"]
+    assert resp.xpath("floor(3.9)") == [3]
+    assert resp.xpath("ceiling(3.1)") == [4]
+    assert resp.xpath("round(2.5)") == [3]
+    assert resp.xpath("contains(//h1, 'World')") == [True]
+    assert resp.xpath("id('box')/span/text()") == ["FoundById"]
+    assert resp.find("id('box')/span/text()") == "FoundById"
+
+    # 4. XPath multiplicative operators (*, div, mod) with precedence over +/-
+    assert resp.xpath("//li[position() mod 2 = 0]/text()") == ["Two", "Four"]
+    assert resp.xpath("//li[@data-n * 2 >= 60]/text()") == ["Three", "Four"]
+    assert resp.xpath("//li[@data-n div 10 = 3]/text()") == ["Three"]
+    assert resp.xpath("//li[1 + 1 * 2]/text()") == ["Three"]
+
+
+
 
 

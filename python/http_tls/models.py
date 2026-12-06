@@ -68,7 +68,7 @@ except ImportError:
     JsonDocument = Any  # type: ignore[misc, assignment]
     _RustSession = None
     _NativeWebSocket = None
-    __version__ = "1.4.3"
+    __version__ = "1.4.4"
     _rust_parse_html = None
     _rust_parse_json = None
     _rust_extract_re = None
@@ -1526,14 +1526,41 @@ class Response:
         "attribute::",
     )
 
+    _XPATH_TOP_FUNCS = (
+        "normalize-space(",
+        "substring-before(",
+        "substring-after(",
+        "substring(",
+        "string-length(",
+        "string(",
+        "concat(",
+        "translate(",
+        "count(",
+        "sum(",
+        "number(",
+        "floor(",
+        "ceiling(",
+        "round(",
+        "boolean(",
+        "contains(",
+        "starts-with(",
+        "ends-with(",
+        "local-name(",
+        "name(",
+        "not(",
+        "id(",
+    )
+
     @classmethod
     def _is_xpath_query(cls, q: str) -> bool:
         if q.startswith(("/", "./", "../", "(", "@")):
             return True
+        ql = q.lower()
+        if any(ql.startswith(fn) for fn in cls._XPATH_TOP_FUNCS):
+            return True
         quote: Optional[str] = None
         bracket = 0
         escaped = False
-        n = len(q)
         for i, ch in enumerate(q):
             if quote is not None:
                 if escaped:
@@ -1555,9 +1582,20 @@ class Response:
                     for axis in cls._XPATH_AXES:
                         if q.startswith(axis, i):
                             after = q[i + len(axis):]
-                            is_css_pseudo = after.startswith("attr(") or (
-                                after.startswith("text")
-                                and (len(after) == 4 or after[4].isspace() or after[4] == ",")
+                            is_css_pseudo = (
+                                after.startswith("attr(")
+                                or (
+                                    after.startswith("text")
+                                    and (len(after) == 4 or after[4].isspace() or after[4] == ",")
+                                )
+                                or (
+                                    after.startswith("direct-text")
+                                    and (len(after) == 11 or after[11].isspace() or after[11] == ",")
+                                )
+                                or (
+                                    after.startswith("own-text")
+                                    and (len(after) == 8 or after[8].isspace() or after[8] == ",")
+                                )
                             )
                             if not is_css_pseudo:
                                 return True
