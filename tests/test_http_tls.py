@@ -1437,6 +1437,439 @@ def test_fourth_pass_xpath_css_upgrades():
     assert resp.xpath("//li[1 + 1 * 2]/text()") == ["Three"]
 
 
+def test_smart_proxy_pool_ws_reconnect_and_stub_parity(http_server):
+    import ast
+    import asyncio
+    import time
+    from pathlib import Path
+    import http_tls
+    from http_tls import ProxyPool, Session, AsyncSession, WebSocket, AsyncWebSocket
+
+    local_server, _ = http_server
+
+    # 1. ProxyPool circuit breaker, exponential cooldown, recovery & least_latency EWMA routing
+    pool = ProxyPool(
+        ["http://p1.test:8080", "http://p2.test:8080", "http://p3.test:8080"],
+        strategy="least_latency",
+        max_failures=2,
+        cooldown=0.12,
+        backoff_factor=2.0,
+    )
+    assert len(pool) == 3 and bool(pool)
+    assert pool.is_ban_status(429) and not pool.is_ban_status(200)
+
+    # Untried proxies sampled first, then fastest EWMA wins
+    pool.mark_success("http://p1.test:8080", latency_ms=120.0)
+    pool.mark_success("http://p2.test:8080", latency_ms=18.0)
+    pool.mark_success("http://p3.test:8080", latency_ms=65.0)
+    assert pool.next() == "http://p2.test:8080"
+
+    # Trip p2 after 2 consecutive failures -> p3 becomes fastest healthy proxy
+    assert pool.mark_failure("http://p2.test:8080", "HTTP 429") is False
+    assert pool.mark_failure("http://p2.test:8080", "HTTP 429") is True
+    assert "http://p2.test:8080" not in pool.healthy_proxies
+    assert pool.next() == "http://p3.test:8080"
+
+    # After cooldown expires, p2 becomes eligible again and closes circuit on success
+    time.sleep(0.15)
+    assert "http://p2.test:8080" in pool.healthy_proxies
+    pool.mark_success("http://p2.test:8080", latency_ms=15.0)
+    stats = {row["proxy"]: row for row in pool.stats()}
+    assert stats["http://p2.test:8080"]["healthy"] is True
+    assert stats["http://p2.test:8080"]["trips"] == 0
+
+    # Session integration with ProxyPool (dead proxy fails over to working path via retries)
+    with Session(proxies_pool=ProxyPool(["http://127.0.0.1:1"], max_failures=1, cooldown=30.0)) as sp:
+        assert sp._proxy_pool_obj is not None
+        assert sp.proxies_pool == ["http://127.0.0.1:1"]
+        r_direct = sp.get(f"{local_server}/echo", proxies={"http": ""})
+        assert r_direct.status_code == 200
+
+    # 2. WebSocket & AsyncWebSocket ping(), heartbeat, and auto_reconnect
+    class _FakeNativeWS:
+        def __init__(self, fail_once: bool = False):
+            self.status_code = 101
+            self.headers = {"upgrade": "websocket"}
+            self.protocol = "chat"
+            self.pings: list[bytes] = []
+            self.sent: list[str] = []
+            self.fail_once = fail_once
+            self.closed = False
+
+        def ping(self, data: bytes = b"") -> None:
+            self.pings.append(data)
+
+        async def aping(self, data: bytes = b"") -> None:
+            self.pings.append(data)
+
+        def send_text(self, text: str) -> None:
+            if self.fail_once:
+                self.fail_once = False
+                raise RuntimeError("[connect] peer reset")
+            self.sent.append(text)
+
+        async def asend_text(self, text: str) -> None:
+            if self.fail_once:
+                self.fail_once = False
+                raise RuntimeError("[connect] peer reset")
+            self.sent.append(text)
+
+        def recv(self):
+            if self.fail_once:
+                self.fail_once = False
+                return None
+            return ("text", b"pong-ok")
+
+        async def arecv(self):
+            if self.fail_once:
+                self.fail_once = False
+                return None
+            return ("text", b"pong-async-ok")
+
+        def close(self, code: int = 1000, reason: str = "") -> None:
+            self.closed = True
+
+        async def aclose(self, code: int = 1000, reason: str = "") -> None:
+            self.closed = True
+
+    created_sync: list[_FakeNativeWS] = []
+
+    def _make_sync():
+        inst = _FakeNativeWS(fail_once=len(created_sync) == 0)
+        created_sync.append(inst)
+        return inst
+
+    with WebSocket(
+        _make_sync(),
+        connector=_make_sync,
+        heartbeat=0.05,
+        auto_reconnect=True,
+        max_reconnects=3,
+        reconnect_delay=0.05,
+    ) as ws:
+        ws.send_text("hello")
+        assert ws.reconnect_count == 1
+        assert created_sync[-1].sent == ["hello"]
+        ws.ping(b"hb")
+        time.sleep(0.08)
+        assert len(created_sync[-1].pings) >= 2
+        assert ws.recv_text() == "pong-ok"
+
+    created_async: list[_FakeNativeWS] = []
+
+    async def _make_async():
+        inst = _FakeNativeWS(fail_once=len(created_async) == 0)
+        created_async.append(inst)
+        return inst
+
+    async def _check_async_ws():
+        first = await _make_async()
+        async with AsyncWebSocket(
+            first,
+            connector=_make_async,
+            heartbeat=0.05,
+            auto_reconnect=True,
+            max_reconnects=3,
+            reconnect_delay=0.05,
+        ) as aws:
+            assert await aws.recv_text() == "pong-async-ok"
+            assert aws.reconnect_count == 1
+            await aws.ping(b"ahb")
+            await asyncio.sleep(0.08)
+            assert len(created_async[-1].pings) >= 2
+
+    asyncio.run(_check_async_ws())
+
+    # 3. Public __all__ vs __init__.pyi stub parity
+    pyi_path = Path(__file__).resolve().parents[1] / "python" / "http_tls" / "__init__.pyi"
+    tree = ast.parse(pyi_path.read_text(encoding="utf-8"))
+    declared: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            declared.add(node.name)
+        elif isinstance(node, ast.Assign):
+            for t in node.targets:
+                if isinstance(t, ast.Name):
+                    declared.add(t.id)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            declared.add(node.target.id)
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                declared.add(alias.asname or alias.name)
+    missing = [sym for sym in http_tls.__all__ if sym not in declared]
+    assert not missing, f"Symbols in http_tls.__all__ missing from __init__.pyi: {missing}"
+
+
+def test_real_network_proxy_pool_and_ws_heartbeat_reconnect():
+    import asyncio
+    import base64
+    import concurrent.futures
+    import hashlib
+    import socket
+    import time
+    from http_tls import AsyncSession, ProxyPool, Session
+
+    # --- Part A: Real local HTTP proxy cluster (banned 429 + slow 45ms + fast) ---
+    hits = {"ban": 0, "slow": 0, "fast": 0}
+    hits_lock = threading.Lock()
+
+    def _start_proxy(tag: str, status: int = 200, delay_s: float = 0.0):
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args):
+                pass
+
+            def do_GET(self):
+                if delay_s > 0:
+                    time.sleep(delay_s)
+                with hits_lock:
+                    hits[tag] += 1
+                body = json.dumps({"via": tag, "path": self.path}).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        return srv, f"http://127.0.0.1:{srv.server_port}"
+
+    s_ban, p_ban = _start_proxy("ban", status=429)
+    s_slow, p_slow = _start_proxy("slow", status=200, delay_s=0.045)
+    s_fast, p_fast = _start_proxy("fast", status=200, delay_s=0.0)
+    try:
+        # 1. Sync Session + least_latency + circuit breaker tripping p_ban on 429
+        pool = ProxyPool(
+            [p_ban, p_slow, p_fast],
+            strategy="least_latency",
+            max_failures=2,
+            cooldown=30.0,
+            ban_status_codes=(429,),
+        )
+        with Session(proxies_pool=pool, retries=3, backoff_factor=0.01, timeout=5) as s:
+            # First requests sample all 3 proxies; p_ban returns 429 and gets retried & tripped
+            for i in range(6):
+                r = s.get(f"http://proxytest.invalid/r{i}")
+                assert r.status_code == 200
+            # Verify gather() also records proxy health & latency into ProxyPool
+            batch = s.gather([f"http://proxytest.invalid/g{i}" for i in range(6)], concurrency=4)
+            assert all(r.status_code == 200 for r in batch)
+
+        stats = {row["proxy"]: row for row in pool.stats()}
+        assert stats[p_ban]["healthy"] is False, f"p_ban should be tripped: {stats[p_ban]}"
+        assert stats[p_fast]["healthy"] is True and stats[p_fast]["successes"] >= 4
+        assert stats[p_slow]["ewma_latency_ms"] is not None and stats[p_fast]["ewma_latency_ms"] is not None
+        assert stats[p_slow]["ewma_latency_ms"] > stats[p_fast]["ewma_latency_ms"]
+
+        # 2. Multi-threaded 16-worker concurrent stress on shared ProxyPool + Session
+        with Session(proxies_pool=pool, retries=1, timeout=5) as s_mt:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
+                futs = [ex.submit(s_mt.get, f"http://proxytest.invalid/mt{i}") for i in range(24)]
+                res_mt = [f.result() for f in futs]
+            assert all(r.status_code == 200 and r.json()["via"] == "fast" for r in res_mt)
+
+        # 3. AsyncSession integration with ProxyPool (auto trips p_ban on 429 and routes to healthy)
+        async def _check_async_pool():
+            apool = ProxyPool([p_ban, p_fast], strategy="round_robin", max_failures=1, cooldown=30.0)
+            async with AsyncSession(proxies_pool=apool, retries=2, backoff_factor=0.01, timeout=5) as asess:
+                r1 = await asess.get("http://proxytest.invalid/a1")
+                assert r1.status_code == 200
+                r2 = await asess.get("http://proxytest.invalid/a2")
+                assert r2.status_code == 200 and r2.json()["via"] == "fast"
+            astats = {row["proxy"]: row for row in apool.stats()}
+            assert astats[p_ban]["healthy"] is False
+            assert astats[p_fast]["successes"] >= 2
+
+        asyncio.run(_check_async_pool())
+
+        # 4. All-proxies-tripped fallback & exponential backoff cooldown
+        epool = ProxyPool([p_ban], max_failures=1, cooldown=0.06, max_cooldown=0.5, backoff_factor=2.0)
+        assert epool.mark_failure(p_ban, "trip1") is True
+        rem1 = epool.stats()[0]["cooldown_remaining"]
+        assert 0.01 <= rem1 <= 0.08
+        # Fallback still returns soonest-expiring proxy instead of None
+        assert epool.next() == p_ban
+        assert epool.mark_failure(p_ban, "trip2") is True
+        rem2 = epool.stats()[0]["cooldown_remaining"]
+        assert rem2 >= rem1
+        epool.reset()
+        assert epool.stats()[0]["healthy"] is True
+    finally:
+        s_ban.shutdown()
+        s_slow.shutdown()
+        s_fast.shutdown()
+
+    # --- Part B: Real RFC 6455 TCP WebSocket server testing real Ping, heartbeat & auto_reconnect ---
+    ws_events: dict = {"conns": 0, "pings": []}
+    ws_lock = threading.Lock()
+    stop_ws = threading.Event()
+
+    def _ws_read_frame(conn: socket.socket):
+        hdr = b""
+        while len(hdr) < 2:
+            chunk = conn.recv(2 - len(hdr))
+            if not chunk:
+                return None
+            hdr += chunk
+        opcode = hdr[0] & 0x0F
+        masked = (hdr[1] & 0x80) != 0
+        length = hdr[1] & 0x7F
+        if length == 126:
+            ext = b""
+            while len(ext) < 2:
+                ext += conn.recv(2 - len(ext))
+            length = int.from_bytes(ext, "big")
+        mask = b""
+        if masked:
+            while len(mask) < 4:
+                mask += conn.recv(4 - len(mask))
+        payload = bytearray()
+        while len(payload) < length:
+            chunk = conn.recv(length - len(payload))
+            if not chunk:
+                return None
+            payload.extend(chunk)
+        if masked:
+            for i in range(length):
+                payload[i] ^= mask[i % 4]
+        return opcode, bytes(payload)
+
+    def _ws_send_frame(conn: socket.socket, opcode: int, data: bytes) -> None:
+        hdr = bytes([0x80 | (opcode & 0x0F), len(data)])
+        conn.sendall(hdr + data)
+
+    def _handle_ws_client(conn: socket.socket) -> None:
+        try:
+            conn.settimeout(3.0)
+            req = b""
+            while b"\r\n\r\n" not in req:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    return
+                req += chunk
+            key = ""
+            for line in req.decode("latin1").split("\r\n"):
+                if line.lower().startswith("sec-websocket-key:"):
+                    key = line.split(":", 1)[1].strip()
+            accept = base64.b64encode(
+                hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()
+            ).decode()
+            conn.sendall(
+                (
+                    "HTTP/1.1 101 Switching Protocols\r\n"
+                    "Upgrade: websocket\r\n"
+                    "Connection: Upgrade\r\n"
+                    f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+                ).encode()
+            )
+            with ws_lock:
+                ws_events["conns"] += 1
+                conn_id = ws_events["conns"]
+            _ws_send_frame(conn, 0x1, f"WELCOME:{conn_id}".encode())
+            while not stop_ws.is_set():
+                frame = _ws_read_frame(conn)
+                if frame is None:
+                    break
+                opcode, payload = frame
+                if opcode == 0x8:  # Close
+                    break
+                if opcode == 0x9:  # RFC 6455 Ping
+                    with ws_lock:
+                        ws_events["pings"].append(payload)
+                    _ws_send_frame(conn, 0xA, payload)  # Pong
+                elif opcode == 0x1:  # Text
+                    if payload == b"DROP_ME":
+                        # Abrupt TCP drop without Close frame to test real auto_reconnect
+                        break
+                    _ws_send_frame(conn, 0x1, payload)
+        except Exception:
+            pass
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    lsock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    lsock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    lsock.bind(("127.0.0.1", 0))
+    lsock.listen(16)
+    lsock.settimeout(0.2)
+    ws_url = f"ws://127.0.0.1:{lsock.getsockname()[1]}/ws"
+
+    def _accept_loop():
+        while not stop_ws.is_set():
+            try:
+                c, _ = lsock.accept()
+                threading.Thread(target=_handle_ws_client, args=(c,), daemon=True).start()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+
+    acc_t = threading.Thread(target=_accept_loop, daemon=True)
+    acc_t.start()
+    try:
+        # 1. Real sync Rust WebSocket: explicit ping + background heartbeat + automatic TCP-drop reconnect
+        with Session(impersonate="chrome_149") as s:
+            with s.ws_connect(
+                ws_url,
+                heartbeat=0.06,
+                auto_reconnect=True,
+                max_reconnects=3,
+                reconnect_delay=0.05,
+            ) as ws:
+                assert ws.recv_text() == "WELCOME:1"
+                ws.ping(b"sync-ping")
+                time.sleep(0.16)
+                ws.send_text("before-drop")
+                assert ws.recv_text() == "before-drop"
+                # Trigger abrupt TCP drop: recv_text() MUST transparently auto-reconnect and receive WELCOME:2
+                ws.send_text("DROP_ME")
+                assert ws.recv_text() == "WELCOME:2"
+                assert ws.reconnect_count == 1
+                ws.send_text("after-drop")
+                assert ws.recv_text() == "after-drop"
+
+        with ws_lock:
+            assert b"sync-ping" in ws_events["pings"]
+            assert len(ws_events["pings"]) >= 2, f"Expected background heartbeat pings, got {ws_events['pings']}"
+            sync_conns = ws_events["conns"]
+            assert sync_conns == 2
+
+        # 2. Real async Rust AsyncWebSocket: explicit ping + background heartbeat + automatic TCP-drop reconnect
+        async def _run_real_async_ws():
+            async with AsyncSession(impersonate="chrome_149") as s:
+                async with await s.ws_connect(
+                    ws_url,
+                    heartbeat=0.06,
+                    auto_reconnect=True,
+                    max_reconnects=3,
+                    reconnect_delay=0.05,
+                ) as aws:
+                    assert await aws.recv_text() == "WELCOME:3"
+                    await aws.ping(b"async-ping")
+                    await asyncio.sleep(0.16)
+                    await aws.send_text("async-before")
+                    assert await aws.recv_text() == "async-before"
+                    await aws.send_text("DROP_ME")
+                    assert await aws.recv_text() == "WELCOME:4"
+                    assert aws.reconnect_count == 1
+                    await aws.send_text("async-after")
+                    assert await aws.recv_text() == "async-after"
+
+        asyncio.run(_run_real_async_ws())
+        with ws_lock:
+            assert b"async-ping" in ws_events["pings"]
+            assert ws_events["conns"] == 4
+    finally:
+        stop_ws.set()
+        lsock.close()
+        acc_t.join(timeout=1.0)
+
+
+
+
 
 
 

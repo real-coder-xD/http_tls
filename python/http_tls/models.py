@@ -68,7 +68,7 @@ except ImportError:
     JsonDocument = Any  # type: ignore[misc, assignment]
     _RustSession = None
     _NativeWebSocket = None
-    __version__ = "1.4.4"
+    __version__ = "1.4.5"
     _rust_parse_html = None
     _rust_parse_json = None
     _rust_extract_re = None
@@ -1741,34 +1741,151 @@ class Response:
 
 
 class WebSocket:
-    """Synchronous TLS-impersonated WebSocket connection backed by Rust BoringSSL."""
+    """Synchronous TLS-impersonated WebSocket connection backed by Rust BoringSSL.
 
-    def __init__(self, native: Any) -> None:
+    Supports optional RFC 6455 background ping keepalive (`heartbeat`) and
+    exponential-backoff `auto_reconnect`.
+    """
+
+    def __init__(
+        self,
+        native: Any,
+        *,
+        connector: Optional[Callable[[], Any]] = None,
+        heartbeat: Optional[float] = None,
+        auto_reconnect: bool = False,
+        max_reconnects: int = 5,
+        reconnect_delay: float = 1.0,
+    ) -> None:
         self._ws = native
+        self._connector = connector
+        self._heartbeat = float(heartbeat) if (heartbeat is not None and heartbeat > 0) else None
+        self._auto_reconnect = bool(auto_reconnect and connector is not None)
+        self._max_reconnects = max(0, int(max_reconnects))
+        self._reconnect_delay = max(0.05, float(reconnect_delay))
+        self._closed = False
+        self._stop_hb = _threading.Event()
+        self._reconnect_lock = _threading.Lock()
+        self._hb_thread: Optional[_threading.Thread] = None
+        self.reconnect_count: int = 0
         self.status_code: int = native.status_code
         self.headers = CaseInsensitiveDict(native.headers)
         self.protocol: Optional[str] = native.protocol
+        if self._heartbeat is not None:
+            self._start_heartbeat()
+
+    def _start_heartbeat(self) -> None:
+        interval = self._heartbeat
+        if interval is None:
+            return
+
+        def _hb_loop() -> None:
+            while not self._stop_hb.wait(interval):
+                if self._closed:
+                    break
+                try:
+                    cur_ws = self._ws
+                    cur_ws.ping(b"")
+                except Exception:
+                    if not self._auto_reconnect or self._closed:
+                        break
+                    try:
+                        self._try_reconnect(cur_ws)
+                    except Exception:
+                        break
+
+        self._hb_thread = _threading.Thread(target=_hb_loop, name="http_tls-ws-hb", daemon=True)
+        self._hb_thread.start()
+
+    def _apply_native(self, native: Any) -> None:
+        self._ws = native
+        self.status_code = native.status_code
+        self.headers = CaseInsensitiveDict(native.headers)
+        self.protocol = native.protocol
+
+    def reconnect(self) -> None:
+        """Manually re-establish the underlying WebSocket connection."""
+        if self._connector is None:
+            raise RuntimeError("WebSocket was not created with a reconnectable connector")
+        try:
+            self._ws.close(1000, "")
+        except Exception:
+            pass
+        native = self._connector()
+        self._closed = False
+        self._apply_native(native)
+        self.reconnect_count += 1
+
+    def _try_reconnect(self, failed_ws: Any = None) -> bool:
+        if not self._auto_reconnect or self._closed or self._connector is None:
+            return False
+        with self._reconnect_lock:
+            if self._closed:
+                return False
+            if failed_ws is not None and self._ws is not failed_ws:
+                return True
+            last_exc: Optional[BaseException] = None
+            for attempt in range(self._max_reconnects):
+                if self._closed:
+                    return False
+                delay = min(self._reconnect_delay * (2.0 ** attempt), 30.0)
+                if self._stop_hb.wait(delay):
+                    return False
+                try:
+                    self.reconnect()
+                    return True
+                except Exception as exc:
+                    last_exc = exc
+            if last_exc is not None:
+                raise last_exc
+            return False
+
+    def ping(self, data: bytes = b"") -> None:
+        cur_ws = self._ws
+        try:
+            cur_ws.ping(data)
+        except RuntimeError as exc:
+            if self._try_reconnect(cur_ws):
+                self._ws.ping(data)
+                return
+            raise _translate_error(exc) from exc
 
     def send_text(self, text: str) -> None:
+        cur_ws = self._ws
         try:
-            self._ws.send_text(text)
+            cur_ws.send_text(text)
         except RuntimeError as exc:
+            if self._try_reconnect(cur_ws):
+                self._ws.send_text(text)
+                return
             raise _translate_error(exc) from exc
 
     def send_bytes(self, data: bytes) -> None:
+        cur_ws = self._ws
         try:
-            self._ws.send_bytes(data)
+            cur_ws.send_bytes(data)
         except RuntimeError as exc:
+            if self._try_reconnect(cur_ws):
+                self._ws.send_bytes(data)
+                return
             raise _translate_error(exc) from exc
 
     def send_json(self, obj: Any) -> None:
         self.send_text(_json.dumps(obj))
 
     def recv(self) -> Optional[Tuple[str, bytes]]:
-        try:
-            return self._ws.recv()
-        except RuntimeError as exc:
-            raise _translate_error(exc) from exc
+        while True:
+            cur_ws = self._ws
+            try:
+                msg = cur_ws.recv()
+            except RuntimeError as exc:
+                if self._try_reconnect(cur_ws):
+                    continue
+                raise _translate_error(exc) from exc
+            if (msg is None or msg[0] == "close") and self._auto_reconnect and not self._closed:
+                if self._try_reconnect(cur_ws):
+                    continue
+            return msg
 
     def recv_text(self) -> Optional[str]:
         while True:
@@ -1784,7 +1901,12 @@ class WebSocket:
         return None if txt is None else _json.loads(txt)
 
     def close(self, code: int = 1000, reason: str = "") -> None:
-        self._ws.close(code, reason)
+        self._closed = True
+        self._stop_hb.set()
+        try:
+            self._ws.close(code, reason)
+        except Exception:
+            pass
 
     def __enter__(self) -> "WebSocket":
         return self
@@ -1794,35 +1916,161 @@ class WebSocket:
 
 
 class AsyncWebSocket:
-    """Native Tokio asynchronous TLS-impersonated WebSocket connection."""
+    """Native Tokio asynchronous TLS-impersonated WebSocket connection.
 
-    def __init__(self, native: Any) -> None:
+    Supports optional RFC 6455 background ping keepalive (`heartbeat`) and
+    exponential-backoff `auto_reconnect`.
+    """
+
+    def __init__(
+        self,
+        native: Any,
+        *,
+        connector: Optional[Callable[[], Any]] = None,
+        heartbeat: Optional[float] = None,
+        auto_reconnect: bool = False,
+        max_reconnects: int = 5,
+        reconnect_delay: float = 1.0,
+    ) -> None:
         self._ws = native
+        self._connector = connector
+        self._heartbeat = float(heartbeat) if (heartbeat is not None and heartbeat > 0) else None
+        self._auto_reconnect = bool(auto_reconnect and connector is not None)
+        self._max_reconnects = max(0, int(max_reconnects))
+        self._reconnect_delay = max(0.05, float(reconnect_delay))
+        self._closed = False
+        self._hb_task: Optional[asyncio.Task[None]] = None
+        self._reconnect_lock: Optional[asyncio.Lock] = None
+        self.reconnect_count: int = 0
         self.status_code: int = native.status_code
         self.headers = CaseInsensitiveDict(native.headers)
         self.protocol: Optional[str] = native.protocol
+        if self._heartbeat is not None:
+            self._start_heartbeat()
+
+    def _start_heartbeat(self) -> None:
+        interval = self._heartbeat
+        if interval is None:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def _hb_loop() -> None:
+            try:
+                while not self._closed:
+                    await asyncio.sleep(interval)
+                    if self._closed:
+                        break
+                    try:
+                        cur_ws = self._ws
+                        await cur_ws.aping(b"")
+                    except Exception:
+                        if not self._auto_reconnect or self._closed:
+                            break
+                        try:
+                            await self._try_reconnect(cur_ws)
+                        except Exception:
+                            break
+            except asyncio.CancelledError:
+                return
+
+        self._hb_task = loop.create_task(_hb_loop())
+
+    def _apply_native(self, native: Any) -> None:
+        self._ws = native
+        self.status_code = native.status_code
+        self.headers = CaseInsensitiveDict(native.headers)
+        self.protocol = native.protocol
+
+    async def reconnect(self) -> None:
+        """Manually re-establish the underlying async WebSocket connection."""
+        if self._connector is None:
+            raise RuntimeError("AsyncWebSocket was not created with a reconnectable connector")
+        try:
+            await self._ws.aclose(1000, "")
+        except Exception:
+            pass
+        native = await self._connector()
+        self._closed = False
+        self._apply_native(native)
+        self.reconnect_count += 1
+
+    async def _try_reconnect(self, failed_ws: Any = None) -> bool:
+        if not self._auto_reconnect or self._closed or self._connector is None:
+            return False
+        if self._reconnect_lock is None:
+            self._reconnect_lock = asyncio.Lock()
+        async with self._reconnect_lock:
+            if self._closed:
+                return False
+            if failed_ws is not None and self._ws is not failed_ws:
+                return True
+            last_exc: Optional[BaseException] = None
+            for attempt in range(self._max_reconnects):
+                if self._closed:
+                    return False
+                delay = min(self._reconnect_delay * (2.0 ** attempt), 30.0)
+                await asyncio.sleep(delay)
+                if self._closed:
+                    return False
+                try:
+                    await self.reconnect()
+                    return True
+                except Exception as exc:
+                    last_exc = exc
+            if last_exc is not None:
+                raise last_exc
+            return False
+
+    async def ping(self, data: bytes = b"") -> None:
+        cur_ws = self._ws
+        try:
+            await cur_ws.aping(data)
+        except RuntimeError as exc:
+            if await self._try_reconnect(cur_ws):
+                await self._ws.aping(data)
+                return
+            raise _translate_error(exc) from exc
 
     async def send_text(self, text: str) -> None:
+        cur_ws = self._ws
         try:
-            await self._ws.asend_text(text)
+            await cur_ws.asend_text(text)
         except RuntimeError as exc:
+            if await self._try_reconnect(cur_ws):
+                await self._ws.asend_text(text)
+                return
             raise _translate_error(exc) from exc
 
     async def send_bytes(self, data: bytes) -> None:
+        cur_ws = self._ws
         try:
-            await self._ws.asend_bytes(data)
+            await cur_ws.asend_bytes(data)
         except RuntimeError as exc:
+            if await self._try_reconnect(cur_ws):
+                await self._ws.asend_bytes(data)
+                return
             raise _translate_error(exc) from exc
 
     async def send_json(self, obj: Any) -> None:
         await self.send_text(_json.dumps(obj))
 
     async def recv(self) -> Optional[Tuple[str, bytes]]:
-        try:
-            res = await self._ws.arecv()
-        except RuntimeError as exc:
-            raise _translate_error(exc) from exc
-        return None if res is None else (res[0], bytes(res[1]))
+        while True:
+            cur_ws = self._ws
+            try:
+                res = await cur_ws.arecv()
+            except RuntimeError as exc:
+                if await self._try_reconnect(cur_ws):
+                    continue
+                raise _translate_error(exc) from exc
+            msg = None if res is None else (res[0], bytes(res[1]))
+            if (msg is None or msg[0] == "close") and self._auto_reconnect and not self._closed:
+                if await self._try_reconnect(cur_ws):
+                    continue
+            return msg
 
     async def recv_text(self) -> Optional[str]:
         while True:
@@ -1838,7 +2086,18 @@ class AsyncWebSocket:
         return None if txt is None else _json.loads(txt)
 
     async def close(self, code: int = 1000, reason: str = "") -> None:
-        await self._ws.aclose(code, reason)
+        self._closed = True
+        if self._hb_task is not None:
+            self._hb_task.cancel()
+            try:
+                await self._hb_task
+            except BaseException:
+                pass
+            self._hb_task = None
+        try:
+            await self._ws.aclose(code, reason)
+        except Exception:
+            pass
 
     async def __aenter__(self) -> "AsyncWebSocket":
         return self

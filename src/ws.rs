@@ -212,6 +212,27 @@ impl NativeWebSocket {
         )
     }
 
+    #[pyo3(signature = (data = Vec::new()))]
+    pub fn ping(&self, py: Python<'_>, data: Vec<u8>) -> PyResult<()> {
+        let sink = Arc::clone(&self.sink);
+        let cancel = Arc::clone(&self.cancel);
+        let cancelled = Arc::clone(&self.cancelled);
+        py.allow_threads(move || {
+            runtime().block_on(send_ws_msg(sink, cancel, cancelled, Message::ping(data)))
+        })
+    }
+
+    #[pyo3(signature = (data = Vec::new()))]
+    pub fn aping<'py>(&self, py: Python<'py>, data: Vec<u8>) -> PyResult<Bound<'py, PyAny>> {
+        let sink = Arc::clone(&self.sink);
+        let cancel = Arc::clone(&self.cancel);
+        let cancelled = Arc::clone(&self.cancelled);
+        pyo3_async_runtimes::tokio::future_into_py(
+            py,
+            send_ws_msg(sink, cancel, cancelled, Message::ping(data)),
+        )
+    }
+
     pub fn recv(&self, py: Python<'_>) -> PyResult<Option<(String, Py<PyBytes>)>> {
         let stream = Arc::clone(&self.stream);
         let cancel = Arc::clone(&self.cancel);

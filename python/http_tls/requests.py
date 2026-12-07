@@ -78,6 +78,7 @@ from http_tls.models import (
     _CffiSession,
     _HAS_CFFI,
 )
+from http_tls.proxy import ProxyPool
 from http_tls.solvers import infer_impersonate_from_user_agent, run_coroutine_sync
 from http_tls.status_codes import codes
 from http_tls.structures import CaseInsensitiveDict
@@ -95,7 +96,7 @@ class Session:
         verify_ssl: bool = True,
         proxies: Optional[Dict[str, str]] = None,
         proxy: Optional[str] = None,
-        proxies_pool: Optional[Sequence[str]] = None,
+        proxies_pool: Optional[Union[Sequence[str], ProxyPool]] = None,
         allow_redirects: bool = True,
         follow_redirects: bool = True,
         max_redirects: int = 10,
@@ -205,6 +206,7 @@ class Session:
         self.alt_svc_cache: Dict[str, Dict[str, str]] = {}
         self._alt_svc_by_origin: Dict[Tuple[str, int], Dict[str, str]] = {}
         self._alt_svc_expiry: Dict[Tuple[str, int], Dict[str, float]] = {}
+        self._proxy_pool_obj: Optional[ProxyPool] = proxies_pool if isinstance(proxies_pool, ProxyPool) else None
         self.proxies_pool: List[str] = list(proxies_pool) if proxies_pool else []
         self._proxy_idx = 0
         self.event_hooks: Dict[str, List[Callable[..., Any]]] = {
@@ -303,11 +305,26 @@ class Session:
         return self._mode
 
     def _next_pool_proxy(self) -> Optional[str]:
+        if self._proxy_pool_obj is not None:
+            return self._proxy_pool_obj.next()
         if not self.proxies_pool:
             return None
         p = self.proxies_pool[self._proxy_idx % len(self.proxies_pool)]
         self._proxy_idx += 1
         return p
+
+    def _record_proxy_response(self, proxy_url: Optional[str], status_code: int, latency_ms: float) -> None:
+        if self._proxy_pool_obj is None or not proxy_url:
+            return
+        if self._proxy_pool_obj.is_ban_status(status_code):
+            self._proxy_pool_obj.mark_failure(proxy_url, f"HTTP {status_code}")
+        else:
+            self._proxy_pool_obj.mark_success(proxy_url, latency_ms)
+
+    def _record_proxy_error(self, proxy_url: Optional[str], exc: BaseException) -> None:
+        if self._proxy_pool_obj is None or not proxy_url:
+            return
+        self._proxy_pool_obj.mark_failure(proxy_url, str(exc))
 
     def _resolve_url(self, url: str) -> str:
         if not self.base_url or url.startswith(("http://", "https://", "ws://", "wss://")):
@@ -903,6 +920,7 @@ class Session:
         for (m, u, h, eff_px), nat in zip(meta_list, natives):
             resp = self._wrap_native(nat, stream=False, is_async=False)
             resp.proxy = eff_px
+            self._record_proxy_response(eff_px, resp.status_code, resp.elapsed * 1000.0)
             self._record_har_entry(m, u, h, resp)
             if self.event_hooks.get("response"):
                 self._run_sync_hooks("response", resp)
@@ -1204,6 +1222,7 @@ class Session:
 
         for attempt in range(max_attempts):
             attempt_proxy = proxy or sticky_proxy or (self._next_pool_proxy() if not proxies else None)
+            attempt_t0 = _time.perf_counter()
             attempt_imp = (
                 str(impersonate)
                 if (impersonate and not solved_clearance)
@@ -1233,6 +1252,7 @@ class Session:
                     or _extract_proxy(None, proxies, url=full_url)
                     or _extract_proxy(None, self.proxies, url=full_url)
                 )
+                self._record_proxy_response(attempt_proxy, resp.status_code, (_time.perf_counter() - attempt_t0) * 1000.0)
 
                 # RFC 7616 DigestAuth automatic 401 handshake
                 if isinstance(auth_obj, DigestAuth) and resp.status_code == 401:
@@ -1283,6 +1303,7 @@ class Session:
                     continue
                 break
             except RequestException as exc:
+                self._record_proxy_error(attempt_proxy, exc)
                 last_exc = exc
                 if attempt + 1 < max_attempts and isinstance(exc, (Timeout, ConnectionError)):
                     _time.sleep(self._backoff_delay(attempt))
@@ -1294,6 +1315,7 @@ class Session:
                 raise
             except (RuntimeError, OSError) as exc:
                 mapped = _translate_error(exc)
+                self._record_proxy_error(attempt_proxy, mapped)
                 last_exc = mapped
                 if attempt + 1 < max_attempts and isinstance(mapped, (Timeout, ConnectionError)):
                     _time.sleep(self._backoff_delay(attempt))
@@ -1302,6 +1324,7 @@ class Session:
             except Exception as exc:
                 if type(exc).__module__.startswith("curl_cffi"):
                     mapped = _translate_error(exc)
+                    self._record_proxy_error(attempt_proxy, mapped)
                     last_exc = mapped
                     if attempt + 1 < max_attempts and isinstance(mapped, (Timeout, ConnectionError)):
                         _time.sleep(self._backoff_delay(attempt))
@@ -1393,6 +1416,11 @@ class Session:
         proxy: Optional[str] = None,
         proxies: Optional[Dict[str, str]] = None,
         verify: Optional[bool] = None,
+        *,
+        heartbeat: Optional[float] = None,
+        auto_reconnect: bool = False,
+        max_reconnects: int = 5,
+        reconnect_delay: float = 1.0,
     ) -> WebSocket:
         if self._mode != "rust":
             raise RuntimeError("ws_connect requires the native Rust BoringSSL engine")
@@ -1400,25 +1428,36 @@ class Session:
         req_headers = dict(self.headers.items())
         if headers:
             req_headers.update(headers)
-        actual_proxy = (
-            _extract_proxy(proxy, proxies, url=full_url)
-            or _extract_proxy(None, self.proxies, url=full_url)
-            or self._next_pool_proxy()
-        )
-        try:
-            native = self._session.ws_connect(
-                url=full_url,
-                headers=req_headers or None,
-                proxy=actual_proxy,
-                verify=verify,
+
+        def _connect() -> Any:
+            actual_proxy = (
+                _extract_proxy(proxy, proxies, url=full_url)
+                or _extract_proxy(None, self.proxies, url=full_url)
+                or self._next_pool_proxy()
             )
-            return WebSocket(native)
-        except ValueError as exc:
-            if str(exc).startswith("Invalid URL"):
-                raise InvalidURL(str(exc)) from exc
-            raise
-        except RuntimeError as exc:
-            raise _translate_error(exc) from exc
+            try:
+                return self._session.ws_connect(
+                    url=full_url,
+                    headers=req_headers or None,
+                    proxy=actual_proxy,
+                    verify=verify,
+                )
+            except ValueError as exc:
+                if str(exc).startswith("Invalid URL"):
+                    raise InvalidURL(str(exc)) from exc
+                raise
+            except RuntimeError as exc:
+                raise _translate_error(exc) from exc
+
+        native = _connect()
+        return WebSocket(
+            native,
+            connector=_connect,
+            heartbeat=heartbeat,
+            auto_reconnect=auto_reconnect,
+            max_reconnects=max_reconnects,
+            reconnect_delay=reconnect_delay,
+        )
 
     def get(self, url: str, **kwargs: Any) -> Response:
         return self.request("GET", url, **kwargs)
@@ -1808,6 +1847,7 @@ class AsyncSession:
 
         for attempt in range(max_attempts):
             attempt_proxy = proxy or sticky_proxy or (s._next_pool_proxy() if not proxies else None)
+            attempt_t0 = _time.perf_counter()
             attempt_imp = (
                 str(impersonate)
                 if (impersonate and not solved_clearance)
@@ -1837,6 +1877,7 @@ class AsyncSession:
                     or _extract_proxy(None, proxies, url=full_url)
                     or _extract_proxy(None, s.proxies, url=full_url)
                 )
+                s._record_proxy_response(attempt_proxy, resp.status_code, (_time.perf_counter() - attempt_t0) * 1000.0)
 
                 if isinstance(auth_obj, DigestAuth) and resp.status_code == 401:
                     www = resp.headers.get("www-authenticate", "")
@@ -1885,6 +1926,7 @@ class AsyncSession:
                     continue
                 break
             except RequestException as exc:
+                s._record_proxy_error(attempt_proxy, exc)
                 if attempt + 1 < max_attempts and isinstance(exc, (Timeout, ConnectionError)):
                     await asyncio.sleep(s._backoff_delay(attempt))
                     continue
@@ -1895,6 +1937,7 @@ class AsyncSession:
                 raise
             except (RuntimeError, OSError) as exc:
                 mapped = _translate_error(exc)
+                s._record_proxy_error(attempt_proxy, mapped)
                 if attempt + 1 < max_attempts and isinstance(mapped, (Timeout, ConnectionError)):
                     await asyncio.sleep(s._backoff_delay(attempt))
                     continue
@@ -1902,6 +1945,7 @@ class AsyncSession:
             except Exception as exc:
                 if type(exc).__module__.startswith("curl_cffi"):
                     mapped = _translate_error(exc)
+                    s._record_proxy_error(attempt_proxy, mapped)
                     if attempt + 1 < max_attempts and isinstance(mapped, (Timeout, ConnectionError)):
                         await asyncio.sleep(s._backoff_delay(attempt))
                         continue
@@ -1923,6 +1967,11 @@ class AsyncSession:
         proxy: Optional[str] = None,
         proxies: Optional[Dict[str, str]] = None,
         verify: Optional[bool] = None,
+        *,
+        heartbeat: Optional[float] = None,
+        auto_reconnect: bool = False,
+        max_reconnects: int = 5,
+        reconnect_delay: float = 1.0,
     ) -> AsyncWebSocket:
         s = self._sync_session
         if s._mode != "rust":
@@ -1931,25 +1980,36 @@ class AsyncSession:
         req_headers = dict(s.headers.items())
         if headers:
             req_headers.update(headers)
-        actual_proxy = (
-            _extract_proxy(proxy, proxies, url=full_url)
-            or _extract_proxy(None, s.proxies, url=full_url)
-            or s._next_pool_proxy()
-        )
-        try:
-            native = await s._session.async_ws_connect(
-                url=full_url,
-                headers=req_headers or None,
-                proxy=actual_proxy,
-                verify=verify,
+
+        async def _connect() -> Any:
+            actual_proxy = (
+                _extract_proxy(proxy, proxies, url=full_url)
+                or _extract_proxy(None, s.proxies, url=full_url)
+                or s._next_pool_proxy()
             )
-            return AsyncWebSocket(native)
-        except ValueError as exc:
-            if str(exc).startswith("Invalid URL"):
-                raise InvalidURL(str(exc)) from exc
-            raise
-        except RuntimeError as exc:
-            raise _translate_error(exc) from exc
+            try:
+                return await s._session.async_ws_connect(
+                    url=full_url,
+                    headers=req_headers or None,
+                    proxy=actual_proxy,
+                    verify=verify,
+                )
+            except ValueError as exc:
+                if str(exc).startswith("Invalid URL"):
+                    raise InvalidURL(str(exc)) from exc
+                raise
+            except RuntimeError as exc:
+                raise _translate_error(exc) from exc
+
+        native = await _connect()
+        return AsyncWebSocket(
+            native,
+            connector=_connect,
+            heartbeat=heartbeat,
+            auto_reconnect=auto_reconnect,
+            max_reconnects=max_reconnects,
+            reconnect_delay=reconnect_delay,
+        )
 
     async def get(self, url: str, **kwargs: Any) -> Response:
         return await self.request("GET", url, **kwargs)

@@ -39,16 +39,17 @@ jobs:
           cargo clippy --manifest-path ffi/Cargo.toml --target-dir target -- -D warnings
           cargo test --no-default-features --features ffi --lib
 
-      - name: Verify Python syntax & stub typing (mypy)
+      - name: Verify Python syntax & full package typing (mypy)
         run: |
           python -m pip install --upgrade pip mypy
           python -m compileall -q python/ tests/ benchmarks/
-          mypy --ignore-missing-imports python/http_tls/__init__.pyi
+          mypy --ignore-missing-imports python/http_tls/
 
   build-wheels:
     name: Build & Test Wheels on ${{ matrix.os }} (${{ matrix.label || matrix.target }})
     runs-on: ${{ matrix.os }}
     needs: [lint]
+    continue-on-error: ${{ matrix.allow_failure || false }}
     strategy:
       fail-fast: false
       matrix:
@@ -62,6 +63,14 @@ jobs:
             target: x86_64-unknown-linux-gnu
             manylinux: 2_28
             run_tests: true
+          # Linux x86_64 Alpine (musllinux_1_2 + BoringSSL)
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            manylinux: musllinux_1_2
+            label: x86_64-musllinux_1_2 (Alpine)
+            run_tests: false
+            run_alpine_test: true
+            allow_failure: true
           # Linux aarch64 (native ARM64 runner + manylinux_2_28 + BoringSSL)
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
@@ -114,6 +123,8 @@ jobs:
                 cmake perl-core clang clang-devel clang-libs llvm-devel git ninja-build
             elif command -v yum >/dev/null 2>&1; then
               yum install -y cmake perl-core clang clang-devel clang-libs llvm-devel git
+            elif command -v apk >/dev/null 2>&1; then
+              apk add --no-cache cmake perl clang clang-dev llvm-dev g++ linux-headers git ninja
             elif command -v apt-get >/dev/null 2>&1; then
               apt-get update && apt-get install -y cmake perl clang libclang-dev git ninja-build
             fi
@@ -137,14 +148,51 @@ jobs:
           target: ${{ matrix.extra_target }}
           args: --release --out dist
 
+      - name: Verify musllinux wheel inside Alpine Docker container
+        if: ${{ matrix.run_alpine_test }}
+        shell: bash
+        run: |
+          docker run --rm -v "$PWD:/io" -w /io python:3.12-alpine sh -eu -c '
+            python -m pip install --no-cache-dir dist/*.whl
+            python -c "import http_tls; d = http_tls.HtmlDocument(\"<p>Giá: 100</p>\"); assert d.css(\"p:contains(Giá)::text\") == [\"Giá: 100\"]; print(\"Alpine musllinux OK:\", http_tls.__version__)"
+          '
+
+      - name: Verify ABI3 wheel compatibility on Python 3.10
+        if: ${{ matrix.os == 'ubuntu-latest' && matrix.run_tests }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: Run pytest on Python 3.10
+        if: ${{ matrix.os == 'ubuntu-latest' && matrix.run_tests }}
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip pytest cryptography certifi
+          python -m pip install dist/*.whl
+          python -m pytest -v tests/
+
       - name: Verify ABI3 wheel compatibility on Python 3.13
-        if: ${{ matrix.os == 'ubuntu-latest' }}
+        if: ${{ matrix.os == 'ubuntu-latest' && matrix.run_tests }}
         uses: actions/setup-python@v5
         with:
           python-version: '3.13'
 
       - name: Run pytest on Python 3.13
-        if: ${{ matrix.os == 'ubuntu-latest' }}
+        if: ${{ matrix.os == 'ubuntu-latest' && matrix.run_tests }}
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip pytest cryptography certifi
+          python -m pip install dist/*.whl
+          python -m pytest -v tests/
+
+      - name: Verify ABI3 wheel compatibility on Python 3.14
+        if: ${{ matrix.os == 'ubuntu-latest' && matrix.run_tests }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+
+      - name: Run pytest on Python 3.14
+        if: ${{ matrix.os == 'ubuntu-latest' && matrix.run_tests }}
         shell: bash
         run: |
           python -m pip install --upgrade pip pytest cryptography certifi

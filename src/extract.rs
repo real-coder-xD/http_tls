@@ -1221,4 +1221,42 @@ mod tests {
         assert!(!is_xpath_query("div.parent::direct-text"));
         assert!(!is_xpath_query("div.parent::own-text"));
     }
+
+    #[test]
+    fn test_fuzz_adversarial_css_xpath_jsonpath_never_panics() {
+        let html = r#"<html><body><div id="a" class="x y">Giá<span>10</span><b>20</b></div><a href="/p?q=1&b=2">Link</a></body></html>"#;
+        let json_str = r#"{"a":1,"arr":[{"id":1,"p":10,"tag":"Giá"},{"id":2,"p":99}],"nested":{"k":"v"}}"#;
+        let tokens: &[&str] = &[
+            "/", "//", ".", "..", "@", "*", "|", "(", ")", "[", "]", "::", ":", ",",
+            "'", "\"", "\\", "div", "span", "text()", "node()", "id(", "count(", "sum(",
+            "normalize-space(", "concat(", "translate(", "substring(", "not(", "and", "or",
+            "mod", "div", "+", "-", "=", "!=", "<=", ">=", ":contains(", ":contains-own(",
+            ":has-text(", "::text", "::direct-text", "::own-text", "::attr(", "$", "$..",
+            "[?(", "&&", "||", "==", "Giá", "đây", "🔥", "999999999999999999999", "-0", " ",
+        ];
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next_u64 = || -> u64 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        for _ in 0..1200 {
+            let n_toks = (next_u64() % 12) as usize + 1;
+            let mut expr = String::with_capacity(64);
+            for _ in 0..n_toks {
+                let idx = (next_u64() as usize) % tokens.len();
+                expr.push_str(tokens[idx]);
+            }
+            let _ = is_xpath_query(&expr);
+            let _ = normalize_css_selector(&expr);
+            let _ = split_css_pseudo(&expr);
+            let _ = extract_css_json(html, &expr, false);
+            let _ = extract_xpath_json(html, &expr, false);
+            let _ = extract_json_path_val(json_str, &expr);
+            let _ = extract_between_all(html, &expr, "</span>");
+            let _ = extract_re_pure(html, &expr);
+        }
+    }
 }

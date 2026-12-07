@@ -1,6 +1,6 @@
 from enum import Enum
-from typing import Any, AsyncContextManager, AsyncIterator, Callable, ContextManager, Dict, Iterator, List, Optional, Sequence, Tuple, Union
-from http_tls import auth, challenge, exceptions, status_codes, structures
+from typing import Any, AsyncContextManager, AsyncIterator, Callable, ContextManager, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple, Union
+from http_tls import auth, challenge, exceptions, proxy, status_codes, structures
 from http_tls.auth import AuthBase, BasicAuth, BearerAuth, DigestAuth
 from http_tls.exceptions import (
     ConnectError,
@@ -515,10 +515,49 @@ class Response:
     async def __aexit__(self, *exc: Any) -> None: ...
     def __bytes__(self) -> bytes: ...
 
+class ProxyPool:
+    VALID_STRATEGIES: Tuple[str, ...]
+    strategy: str
+    max_failures: int
+    cooldown: float
+    max_cooldown: float
+    backoff_factor: float
+    ban_status_codes: frozenset[int]
+    ewma_alpha: float
+    def __init__(
+        self,
+        proxies: Sequence[str],
+        *,
+        strategy: str = "round_robin",
+        max_failures: int = 3,
+        cooldown: float = 60.0,
+        max_cooldown: float = 600.0,
+        backoff_factor: float = 2.0,
+        ban_status_codes: Iterable[int] = (403, 407, 429, 502, 503, 504),
+        ewma_alpha: float = 0.3,
+    ) -> None: ...
+    def add(self, proxy: str) -> None: ...
+    def remove(self, proxy: str) -> bool: ...
+    def reset(self, proxy: Optional[str] = None) -> None: ...
+    def is_ban_status(self, status_code: int) -> bool: ...
+    def next(self) -> Optional[str]: ...
+    def select(self) -> Optional[str]: ...
+    def mark_success(self, proxy: Optional[str], latency_ms: Optional[float] = None) -> None: ...
+    def mark_failure(self, proxy: Optional[str], reason: Optional[str] = None) -> bool: ...
+    @property
+    def healthy_proxies(self) -> List[str]: ...
+    def stats(self) -> List[Dict[str, Any]]: ...
+    def __len__(self) -> int: ...
+    def __bool__(self) -> bool: ...
+    def __iter__(self) -> Iterator[str]: ...
+
 class WebSocket:
     status_code: int
     headers: CaseInsensitiveDict
     protocol: Optional[str]
+    reconnect_count: int
+    def ping(self, data: bytes = b"") -> None: ...
+    def reconnect(self) -> None: ...
     def send_text(self, text: str) -> None: ...
     def send_bytes(self, data: bytes) -> None: ...
     def send_json(self, obj: Any) -> None: ...
@@ -533,6 +572,9 @@ class AsyncWebSocket:
     status_code: int
     headers: CaseInsensitiveDict
     protocol: Optional[str]
+    reconnect_count: int
+    async def ping(self, data: bytes = b"") -> None: ...
+    async def reconnect(self) -> None: ...
     async def send_text(self, text: str) -> None: ...
     async def send_bytes(self, data: bytes) -> None: ...
     async def send_json(self, obj: Any) -> None: ...
@@ -593,7 +635,7 @@ class Session:
         verify_ssl: bool = True,
         proxies: Optional[Dict[str, str]] = None,
         proxy: Optional[str] = None,
-        proxies_pool: Optional[Sequence[str]] = None,
+        proxies_pool: Optional[Union[Sequence[str], ProxyPool]] = None,
         allow_redirects: bool = True,
         follow_redirects: bool = True,
         max_redirects: int = 10,
@@ -687,6 +729,11 @@ class Session:
         proxy: Optional[str] = None,
         proxies: Optional[Dict[str, str]] = None,
         verify: Optional[bool] = None,
+        *,
+        heartbeat: Optional[float] = None,
+        auto_reconnect: bool = False,
+        max_reconnects: int = 5,
+        reconnect_delay: float = 1.0,
     ) -> WebSocket: ...
     def get(self, url: str, **kwargs: Any) -> Response: ...
     def post(self, url: str, **kwargs: Any) -> Response: ...
@@ -733,7 +780,7 @@ class AsyncSession:
         verify_ssl: bool = True,
         proxies: Optional[Dict[str, str]] = None,
         proxy: Optional[str] = None,
-        proxies_pool: Optional[Sequence[str]] = None,
+        proxies_pool: Optional[Union[Sequence[str], ProxyPool]] = None,
         allow_redirects: bool = True,
         follow_redirects: bool = True,
         max_redirects: int = 10,
@@ -830,6 +877,11 @@ class AsyncSession:
         proxy: Optional[str] = None,
         proxies: Optional[Dict[str, str]] = None,
         verify: Optional[bool] = None,
+        *,
+        heartbeat: Optional[float] = None,
+        auto_reconnect: bool = False,
+        max_reconnects: int = 5,
+        reconnect_delay: float = 1.0,
     ) -> AsyncWebSocket: ...
     async def get(self, url: str, **kwargs: Any) -> Response: ...
     async def post(self, url: str, **kwargs: Any) -> Response: ...

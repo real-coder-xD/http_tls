@@ -9,7 +9,8 @@
 from __future__ import annotations
 
 import sys
-from http_tls import auth, challenge, exceptions, models, requests, solvers, status_codes, structures
+from http_tls import auth, challenge, exceptions, models, proxy, requests, solvers, status_codes, structures
+from http_tls.proxy import ProxyPool
 from http_tls.auth import AuthBase, BasicAuth, BearerAuth, DigestAuth
 from http_tls.solvers import (
     BestDriverSolver,
@@ -121,6 +122,8 @@ __all__ = [
     "TimeoutConfig",
     "Limits",
     "MockTransport",
+    "proxy",
+    "ProxyPool",
     "solvers",
     "BestDriverSolver",
     "PlaywrightSolver",

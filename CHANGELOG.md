@@ -2,6 +2,20 @@
 
 All notable changes to `http_tls` are documented in this file.
 
+## [1.4.5] - 2026-12-08
+
+### Smart `ProxyPool`, WebSocket Heartbeat & Auto-Reconnect, Rust Parser Fuzzing & Docs/CI Hardening
+- **Smart `ProxyPool` (`python/http_tls/proxy.py`, `python/http_tls/requests.py`):**
+  - Added thread-safe `ProxyPool` supporting `"round_robin"`, `"random"`, and EWMA `"least_latency"` routing strategies, automatic circuit breaker (`max_failures`, exponential `cooldown` backoff up to `max_cooldown`, `ban_status_codes=(403, 407, 429, 502, 503, 504)`), safe all-tripped fallback, and live `pool.stats()` / `pool.healthy_proxies` introspection.
+  - Integrated seamlessly with `Session(proxies_pool=pool)`, `Session.gather()`, and `AsyncSession(proxies_pool=pool)` to automatically record per-proxy latency and trip failing/banned proxies.
+- **WebSocket RFC 6455 `ping()`, `heartbeat` & `auto_reconnect` (`src/ws.rs`, `python/http_tls/models.py`, `python/http_tls/requests.py`):**
+  - Exposed native RFC 6455 `ping(data=b"")` / `aping(data=b"")` frames on `NativeWebSocket`, `WebSocket`, and `AsyncWebSocket`.
+  - Added background `heartbeat` keepalive and exponential-backoff `auto_reconnect` (`max_reconnects`, `reconnect_delay`, `reconnect()`, `reconnect_count`) guarded by `_reconnect_lock` against concurrent heartbeat/`recv()` reconnect races.
+- **Rust Parser Fuzzing, Multi-Python CI & MkDocs Pages (`src/extract.rs`, `src/options.rs`, `.github/workflows/release.yml`, `.github/workflows/docs.yml`, `docs/`):**
+  - Added 2,200 deterministic adversarial fuzz test cases across CSS3/XPath/JSONPath/Regex/between and JA3/Akamai H2/QUIC/TLS parsers verifying zero panics or stack overflows.
+  - Expanded CI verification to full-package `mypy python/http_tls/`, `__all__` vs `__init__.pyi` stub parity test, Python `3.10 / 3.12 / 3.13 / 3.14` ABI3 wheel matrix, Alpine `musllinux_1_2` wheel target, and automated MkDocs Material GitHub Pages deployment.
+  - Updated `docs/extraction.md` and `docs/fingerprinting.md` with `v1.4.4–v1.4.5` features and real-world Wikipedia 1.08 MB benchmarks.
+
 ## [1.4.4] - 2026-12-06
 
 ### Upgraded Rust HTML5 CSS3 & W3C XPath 1.0 Extraction Engine + Modular Architecture

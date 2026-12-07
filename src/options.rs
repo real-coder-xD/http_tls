@@ -1275,4 +1275,33 @@ mod tests {
         .unwrap();
         assert_eq!(dep_raw.headers_stream_dependency.unwrap().0, 3);
     }
+
+    #[test]
+    fn test_fuzz_ja3_akamai_quic_options_never_panics() {
+        let frags: &[&str] = &[
+            ",", "-", "|", ";", ":", "0", "1", "771", "4865", "65536", "2147483648",
+            "99999999999999999999", "-1", "m", "a", "s", "p", "Giá", "🔥", "", "abc",
+        ];
+        let mut seed: u64 = 0xD1B5_4A32_D192_ED03;
+        let mut next_u64 = || -> u64 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..1000 {
+            let n = (next_u64() % 14) as usize + 1;
+            let mut s = String::with_capacity(64);
+            for _ in 0..n {
+                s.push_str(frags[(next_u64() as usize) % frags.len()]);
+            }
+            let _ = parse_ja3_to_tls_json(&s);
+            let _ = parse_akamai_h2_to_http2_json(&s);
+            if let Ok(v) = serde_json::from_str::<Value>(&s) {
+                let _ = parse_http2_options_json(&v);
+                let _ = parse_quic_options_json(&v);
+                let _ = parse_tls_options_json(&v);
+            }
+        }
+    }
 }

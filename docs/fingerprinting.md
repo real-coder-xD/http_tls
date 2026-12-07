@@ -31,3 +31,42 @@ with http_tls.Session(
 ) as s:
     r = s.get("https://api.example.com/health")
 ```
+
+## Smart `ProxyPool` (Circuit Breaker, Cooldown & Latency Routing)
+
+```python
+import http_tls
+
+pool = http_tls.ProxyPool(
+    [
+        "http://user:pass@proxy1.example:8080",
+        "http://user:pass@proxy2.example:8080",
+        "socks5h://user:pass@proxy3.example:1080",
+    ],
+    strategy="least_latency",   # "round_robin" | "random" | "least_latency"
+    max_failures=2,             # trip circuit breaker after 2 consecutive bans/errors
+    cooldown=60.0,              # initial cooldown in seconds (exponential backoff up to max_cooldown)
+    ban_status_codes=(403, 407, 429, 502, 503, 504),
+)
+
+with http_tls.Session(proxies_pool=pool, retries=3) as s:
+    r = s.get("https://httpbin.org/ip")
+    print(pool.stats())
+```
+
+## WebSocket Heartbeat & Auto-Reconnect
+
+```python
+import http_tls
+
+with http_tls.Session(impersonate="chrome_149") as s:
+    with s.ws_connect(
+        "wss://echo.websocket.org",
+        heartbeat=15.0,       # background RFC 6455 Ping every 15s
+        auto_reconnect=True,  # exponential backoff reconnect on drop
+        max_reconnects=5,
+        reconnect_delay=1.0,
+    ) as ws:
+        ws.send_text("hello")
+        print(ws.recv_text())
+```
