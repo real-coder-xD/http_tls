@@ -6,7 +6,7 @@ Use `http_tls` natively from **C# (.NET)**, **Go**, **Node.js**, **C/C++**, **PH
 
 ## 1. Download & Platform Requirements
 
-Pre-built binaries and [`http_tls.h`](../include/http_tls.h) are attached to every [GitHub Release](https://github.com/real-coder-xD/http_tls/releases):
+Pre-built binaries and [`http_tls.h`](https://github.com/real-coder-xD/http_tls/blob/main/include/http_tls.h) are attached to every [GitHub Release](https://github.com/real-coder-xD/http_tls/releases):
 
 | Platform | Release Asset | System Runtime Requirement |
 | :--- | :--- | :--- |
@@ -36,7 +36,7 @@ Pre-built binaries and [`http_tls.h`](../include/http_tls.h) are attached to eve
 
 ## 3. Complete C-ABI Reference (19 Functions)
 
-Header file: [`include/http_tls.h`](../include/http_tls.h)
+Header file: [`include/http_tls.h`](https://github.com/real-coder-xD/http_tls/blob/main/include/http_tls.h)
 
 | Group | Function | Input | Output |
 | :--- | :--- | :--- | :--- |
@@ -267,12 +267,12 @@ Every failure returns `{"ok": false, "error": "human-readable detail", "error_ki
 
 ## 5. Runnable Language Examples
 
-Complete projects live under [`ffi/examples/`](../ffi/examples/):
+Complete projects live under [`ffi/examples/`](https://github.com/real-coder-xD/http_tls/tree/main/ffi/examples):
 
-- **C# (.NET 8+ P/Invoke):** [`ffi/examples/csharp/Program.cs`](../ffi/examples/csharp/Program.cs)
-- **Go (Zero-CGO Windows DLL):** [`ffi/examples/go/main.go`](../ffi/examples/go/main.go)
-- **Node.js (`koffi` Windows/Linux/macOS):** [`ffi/examples/nodejs/example.mjs`](../ffi/examples/nodejs/example.mjs)
-- **C / C++ Header:** [`include/http_tls.h`](../include/http_tls.h)
+- **C# (.NET 8+ P/Invoke):** [`ffi/examples/csharp/Program.cs`](https://github.com/real-coder-xD/http_tls/blob/main/ffi/examples/csharp/Program.cs)
+- **Go (Zero-CGO Windows DLL):** [`ffi/examples/go/main.go`](https://github.com/real-coder-xD/http_tls/blob/main/ffi/examples/go/main.go)
+- **Node.js (`koffi` Windows/Linux/macOS):** [`ffi/examples/nodejs/example.mjs`](https://github.com/real-coder-xD/http_tls/blob/main/ffi/examples/nodejs/example.mjs)
+- **C / C++ Header:** [`include/http_tls.h`](https://github.com/real-coder-xD/http_tls/blob/main/include/http_tls.h)
 
 ### PHP 8.1+ (Built-in FFI, zero Composer deps)
 
