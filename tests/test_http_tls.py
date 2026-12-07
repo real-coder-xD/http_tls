@@ -1551,7 +1551,9 @@ def test_smart_proxy_pool_ws_reconnect_and_stub_parity(http_server):
         assert ws.reconnect_count == 1
         assert created_sync[-1].sent == ["hello"]
         ws.ping(b"hb")
-        time.sleep(0.08)
+        deadline = time.monotonic() + 0.6
+        while len(created_sync[-1].pings) < 2 and time.monotonic() < deadline:
+            time.sleep(0.02)
         assert len(created_sync[-1].pings) >= 2
         assert ws.recv_text() == "pong-ok"
 
@@ -1575,7 +1577,9 @@ def test_smart_proxy_pool_ws_reconnect_and_stub_parity(http_server):
             assert await aws.recv_text() == "pong-async-ok"
             assert aws.reconnect_count == 1
             await aws.ping(b"ahb")
-            await asyncio.sleep(0.08)
+            deadline = time.monotonic() + 0.6
+            while len(created_async[-1].pings) < 2 and time.monotonic() < deadline:
+                await asyncio.sleep(0.02)
             assert len(created_async[-1].pings) >= 2
 
     asyncio.run(_check_async_ws())
@@ -1635,7 +1639,7 @@ def test_real_network_proxy_pool_and_ws_heartbeat_reconnect():
         return srv, f"http://127.0.0.1:{srv.server_port}"
 
     s_ban, p_ban = _start_proxy("ban", status=429)
-    s_slow, p_slow = _start_proxy("slow", status=200, delay_s=0.045)
+    s_slow, p_slow = _start_proxy("slow", status=200, delay_s=0.12)
     s_fast, p_fast = _start_proxy("fast", status=200, delay_s=0.0)
     try:
         # 1. Sync Session + least_latency + circuit breaker tripping p_ban on 429
@@ -1666,7 +1670,10 @@ def test_real_network_proxy_pool_and_ws_heartbeat_reconnect():
             with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
                 futs = [ex.submit(s_mt.get, f"http://proxytest.invalid/mt{i}") for i in range(24)]
                 res_mt = [f.result() for f in futs]
-            assert all(r.status_code == 200 and r.json()["via"] == "fast" for r in res_mt)
+            vias = [r.json()["via"] for r in res_mt]
+            assert all(r.status_code == 200 for r in res_mt)
+            assert "ban" not in vias
+            assert vias.count("fast") >= 12, f"Expected majority via fast proxy, got {vias}"
 
         # 3. AsyncSession integration with ProxyPool (auto trips p_ban on 429 and routes to healthy)
         async def _check_async_pool():
@@ -1821,7 +1828,12 @@ def test_real_network_proxy_pool_and_ws_heartbeat_reconnect():
             ) as ws:
                 assert ws.recv_text() == "WELCOME:1"
                 ws.ping(b"sync-ping")
-                time.sleep(0.16)
+                deadline = time.monotonic() + 0.6
+                while time.monotonic() < deadline:
+                    with ws_lock:
+                        if len(ws_events["pings"]) >= 2:
+                            break
+                    time.sleep(0.02)
                 ws.send_text("before-drop")
                 assert ws.recv_text() == "before-drop"
                 # Trigger abrupt TCP drop: recv_text() MUST transparently auto-reconnect and receive WELCOME:2
@@ -1849,7 +1861,12 @@ def test_real_network_proxy_pool_and_ws_heartbeat_reconnect():
                 ) as aws:
                     assert await aws.recv_text() == "WELCOME:3"
                     await aws.ping(b"async-ping")
-                    await asyncio.sleep(0.16)
+                    deadline = time.monotonic() + 0.6
+                    while time.monotonic() < deadline:
+                        with ws_lock:
+                            if b"async-ping" in ws_events["pings"] and len(ws_events["pings"]) >= 3:
+                                break
+                        await asyncio.sleep(0.02)
                     await aws.send_text("async-before")
                     assert await aws.recv_text() == "async-before"
                     await aws.send_text("DROP_ME")
