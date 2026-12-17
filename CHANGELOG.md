@@ -2,6 +2,21 @@
 
 All notable changes to `http_tls` are documented in this file.
 
+## [1.4.6] - 2026-12-18
+
+### Full-Stack Multithreading, Multiprocessing & Fork-Safety Hardening (Zero Breaking API Changes)
+- **Rust Core & C-ABI FFI Concurrency (`src/lib.rs`, `src/h3_transport.rs`, `src/ws.rs`, `src/ffi.rs`, `src/doh.rs`, `src/quic_boring.rs`, `src/tcp_ech.rs`, `src/extract.rs`, `src/extract/jsonpath.rs`):**
+  - Made Tokio `runtime()`, `future_into_py_compat()`, `NativeSession` pools & `EmulationState`, C-ABI registries (`sessions`/`streams`/`websockets`), regex cache, and `keylog_lock()` PID-aware with loop-CAS swaps so Unix `fork()` child processes never deadlock on inherited parent runtime handles or mutexes.
+  - Fixed `evict_and_drain` non-Tokio thread panic (`runtime().spawn`), moved `H3Pool` eviction/close outside the pool mutex, added lock-free `AtomicUsize` pool counts, and switched `ticket_cache` / `clients` / regex cache from full `clear()` to single-entry eviction.
+  - Added `Notify` + `AtomicBool` cancellation wakeup on `NativeStream`, `NativeWebSocket`, and C-ABI stream/WS handles so cross-thread `close()`/`aclose()`/`http_tls_stream_close`/`http_tls_ws_close` immediately unblock stuck readers/senders without hanging.
+  - Added per-host single-flight locking in `DohResolver` and ECH DoH fetches, atomic single-syscall `SSLKEYLOGFILE` writes, snapshot-consistent `EmulationState` generations under concurrent `set_impersonate()`, and GIL release (`py.allow_threads`) across session setup and Rust HTML/JSON/regex extraction.
+- **Python Layer Thread-Safety, Pickling & Atomic Persistence (`python/http_tls/{models,requests,structures,auth,proxy,solvers}.py`):**
+  - Added `RLock` synchronization and pickling (`__reduce__`/`__getstate__`/`__setstate__`) across `Cookies` (including `|`, `|=`, `==`, `repr`), `CaseInsensitiveDict`, `Response` (coalesced `aread()`/`atext()`, encoding-generation cache invalidation, pickling even after `.css()`/`.xpath()`/`.json_path()`), `ProxyPool`, `DigestAuth`, `PlaywrightSolver`, and `BestDriverSolver`.
+  - Eliminated `WebSocket`/`AsyncWebSocket` concurrent `close()` vs `_try_reconnect()` zombie socket races and added immediate backoff sleep wakeup on `AsyncWebSocket.close()`.
+  - Guarded `Session` shared state (`alt_svc`, `proxies_pool`, `har_entries`, `headers`/`params`/`proxies` snapshots, atomic cookie sync), added `os.register_at_fork` cleanup for solver globals, and implemented atomic temp-file + `os.replace` writes for `save_storage_state()` and `export_har()`.
+- **Regression Suite (`tests/test_concurrency.py`):**
+  - Added 29 dedicated multithreading, `multiprocessing` (`spawn` + Linux `fork()`), pickling, HTTP/3 + Real ECH + DoH pool-coalescing, and C-ABI FFI concurrency tests, plus 3 Rust multithreaded unit tests.
+
 ## [1.4.5] - 2026-12-08
 
 ### Smart `ProxyPool`, WebSocket Heartbeat & Auto-Reconnect, Rust Parser Fuzzing & Docs/CI Hardening
