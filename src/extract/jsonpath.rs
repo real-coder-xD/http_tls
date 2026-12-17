@@ -10,7 +10,8 @@ use serde_json::Value;
 use std::collections::HashMap;
 #[cfg(feature = "python")]
 use std::sync::Arc;
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::RwLock;
 
 use super::{
     find_top_level_op, split_top_level_keyword, strip_func_call, unquote_literal,
@@ -22,20 +23,53 @@ use super::{
 // ---------------------------------------------------------------------------
 const REGEX_CACHE_LIMIT: usize = 128;
 
+struct PidRegexCache {
+    pid: u32,
+    map: RwLock<HashMap<String, Regex>>,
+}
+
+fn regex_cache() -> &'static RwLock<HashMap<String, Regex>> {
+    static CACHE: AtomicPtr<PidRegexCache> = AtomicPtr::new(std::ptr::null_mut());
+    let cur_pid = std::process::id();
+    loop {
+        let ptr = CACHE.load(Ordering::Acquire);
+        if !ptr.is_null() {
+            let c = unsafe { &*ptr };
+            if c.pid == cur_pid {
+                return &c.map;
+            }
+        }
+        let fresh = Box::into_raw(Box::new(PidRegexCache {
+            pid: cur_pid,
+            map: RwLock::new(HashMap::new()),
+        }));
+        match CACHE.compare_exchange(ptr, fresh, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return unsafe { &(*fresh).map },
+            Err(_) => unsafe {
+                drop(Box::from_raw(fresh));
+            },
+        }
+    }
+}
+
 fn get_cached_regex(pattern: &str) -> Result<Regex, String> {
-    static CACHE: OnceLock<Mutex<HashMap<String, Regex>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cache = regex_cache();
     {
-        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = cache.read().unwrap_or_else(|e| e.into_inner());
         if let Some(re) = guard.get(pattern) {
             return Ok(re.clone());
         }
     }
     let compiled = Regex::new(pattern)
         .map_err(|e| format!("Invalid regex pattern '{pattern}': {e}"))?;
-    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = cache.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = guard.get(pattern) {
+        return Ok(existing.clone());
+    }
     if guard.len() >= REGEX_CACHE_LIMIT {
-        guard.clear();
+        if let Some(evict_key) = guard.keys().next().cloned() {
+            guard.remove(&evict_key);
+        }
     }
     guard.insert(pattern.to_string(), compiled.clone());
     Ok(compiled)
@@ -82,14 +116,16 @@ pub(crate) fn extract_re_first_pure(text: &str, pattern: &str) -> Result<Option<
 
 #[cfg(feature = "python")]
 #[pyfunction]
-pub fn extract_re(text: &str, pattern: &str) -> PyResult<Vec<String>> {
-    extract_re_pure(text, pattern).map_err(PyValueError::new_err)
+pub fn extract_re(py: Python<'_>, text: &str, pattern: &str) -> PyResult<Vec<String>> {
+    py.allow_threads(|| extract_re_pure(text, pattern))
+        .map_err(PyValueError::new_err)
 }
 
 #[cfg(feature = "python")]
 #[pyfunction]
-pub fn extract_re_first(text: &str, pattern: &str) -> PyResult<Option<String>> {
-    extract_re_first_pure(text, pattern).map_err(PyValueError::new_err)
+pub fn extract_re_first(py: Python<'_>, text: &str, pattern: &str) -> PyResult<Option<String>> {
+    py.allow_threads(|| extract_re_first_pure(text, pattern))
+        .map_err(PyValueError::new_err)
 }
 
 #[cfg_attr(feature = "python", pyfunction)]
@@ -759,8 +795,9 @@ pub struct NativeJsonDoc {
 
 #[cfg(feature = "python")]
 #[pyfunction]
-pub fn parse_json(text: &str) -> PyResult<NativeJsonDoc> {
-    let root: Value = serde_json::from_str(text)
+pub fn parse_json(py: Python<'_>, text: &str) -> PyResult<NativeJsonDoc> {
+    let root: Value = py
+        .allow_threads(|| serde_json::from_str(text))
         .map_err(|e| PyValueError::new_err(format!("Invalid JSON payload: {e}")))?;
     Ok(NativeJsonDoc {
         root: Arc::new(root),
@@ -771,13 +808,19 @@ pub fn parse_json(text: &str) -> PyResult<NativeJsonDoc> {
 #[pymethods]
 impl NativeJsonDoc {
     #[new]
-    pub fn new(text: &str) -> PyResult<Self> {
-        parse_json(text)
+    pub fn new(py: Python<'_>, text: &str) -> PyResult<Self> {
+        parse_json(py, text)
     }
 
     pub fn query(&self, py: Python<'_>, path: &str) -> PyResult<(bool, Py<PyAny>)> {
-        let tokens = parse_json_path(path).map_err(PyValueError::new_err)?;
-        match eval_json_tokens(&self.root, &tokens) {
+        let root = Arc::clone(&self.root);
+        let result = py
+            .allow_threads(|| {
+                let tokens = parse_json_path(path)?;
+                Ok::<_, String>(eval_json_tokens(&root, &tokens))
+            })
+            .map_err(PyValueError::new_err)?;
+        match result {
             Some(v) => Ok((true, json_value_to_py(py, &v)?)),
             None => Ok((false, py.None())),
         }
@@ -806,10 +849,15 @@ impl NativeJsonDoc {
 #[cfg(feature = "python")]
 #[pyfunction]
 pub fn extract_json_path(py: Python<'_>, text: &str, path: &str) -> PyResult<(bool, Py<PyAny>)> {
-    let tokens = parse_json_path(path).map_err(PyValueError::new_err)?;
-    let root: Value = serde_json::from_str(text)
-        .map_err(|e| PyValueError::new_err(format!("Invalid JSON payload: {e}")))?;
-    match eval_json_tokens(&root, &tokens) {
+    let result = py
+        .allow_threads(|| -> Result<Option<Value>, String> {
+            let tokens = parse_json_path(path)?;
+            let root: Value = serde_json::from_str(text)
+                .map_err(|e| format!("Invalid JSON payload: {e}"))?;
+            Ok(eval_json_tokens(&root, &tokens))
+        })
+        .map_err(PyValueError::new_err)?;
+    match result {
         Some(v) => Ok((true, json_value_to_py(py, &v)?)),
         None => Ok((false, py.None())),
     }

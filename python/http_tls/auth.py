@@ -6,7 +6,8 @@ import base64
 import hashlib
 import os
 import re
-from typing import Dict, Optional
+import threading
+from typing import Any, Dict, Optional
 from urllib.parse import urlsplit
 
 __all__ = ["AuthBase", "BasicAuth", "BearerAuth", "DigestAuth"]
@@ -53,9 +54,28 @@ class DigestAuth(AuthBase):
     def __init__(self, username: str, password: str) -> None:
         self.username = username
         self.password = password
+        self._lock = threading.Lock()
         self._nc = 0
         self._last_nonce: Optional[str] = None
         self._last_challenge: Optional[Dict[str, str]] = None
+
+    def __getstate__(self) -> Dict[str, Any]:
+        with self._lock:
+            return {
+                "username": self.username,
+                "password": self.password,
+                "_nc": self._nc,
+                "_last_nonce": self._last_nonce,
+                "_last_challenge": dict(self._last_challenge) if self._last_challenge is not None else None,
+            }
+
+    def __setstate__(self, state: Dict[str, Any]) -> None:
+        self.username = state["username"]
+        self.password = state["password"]
+        self._lock = threading.Lock()
+        self._nc = int(state.get("_nc", 0))
+        self._last_nonce = state.get("_last_nonce")
+        self._last_challenge = state.get("_last_challenge")
 
     @staticmethod
     def parse_challenge(www_authenticate: str) -> Optional[Dict[str, str]]:
@@ -143,13 +163,15 @@ class DigestAuth(AuthBase):
         return params if "realm" in params and "nonce" in params else None
 
     def build_header(self, method: str, url: str, challenge: Dict[str, str], body: bytes = b"") -> str:
-        self._last_challenge = challenge
         nonce = challenge.get("nonce", "")
-        if nonce != self._last_nonce:
-            self._nc = 0
-            self._last_nonce = nonce
-        self._nc += 1
-        nc_hex = f"{self._nc:08x}"
+        with self._lock:
+            self._last_challenge = dict(challenge)
+            if nonce != self._last_nonce:
+                self._nc = 0
+                self._last_nonce = nonce
+            self._nc += 1
+            nc_val = self._nc
+        nc_hex = f"{nc_val:08x}"
         cnonce = os.urandom(8).hex()
 
         realm = challenge.get("realm", "")

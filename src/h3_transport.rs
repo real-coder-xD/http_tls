@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::lookup_host;
@@ -399,7 +400,7 @@ fn evict_and_drain(entry: PooledH3Conn) {
         entry.close();
         return;
     }
-    tokio::spawn(async move {
+    runtime().spawn(async move {
         let PooledH3Conn {
             endpoint,
             conn,
@@ -434,32 +435,54 @@ impl Drop for H3PoolInner {
     }
 }
 
-pub(crate) type H3Pool = Arc<tokio::sync::Mutex<H3PoolInner>>;
+#[derive(Default)]
+pub(crate) struct H3PoolState {
+    pub(crate) inner: tokio::sync::Mutex<H3PoolInner>,
+    pub(crate) count: AtomicUsize,
+}
+
+impl H3PoolState {
+    #[allow(dead_code)]
+    pub(crate) fn len(&self) -> usize {
+        self.count.load(Ordering::Acquire)
+    }
+}
+
+pub(crate) type H3Pool = Arc<H3PoolState>;
 
 pub(crate) fn clear_h3_pool_sync(h3_pool: &H3Pool) {
     let has_external_holders = Arc::strong_count(h3_pool) > 1;
-    if let Ok(mut guard) = h3_pool.try_lock() {
-        for (_, entry) in guard.conns.drain() {
+    if let Ok(mut guard) = h3_pool.inner.try_lock() {
+        let drained: Vec<PooledH3Conn> = guard.conns.drain().map(|(_, e)| e).collect();
+        guard.dial_locks.retain(|_, lk| Arc::strong_count(lk) > 1);
+        h3_pool.count.store(0, Ordering::Release);
+        drop(guard);
+        for entry in drained {
             if has_external_holders {
                 evict_and_drain(entry);
             } else {
                 entry.close();
             }
         }
-        guard.dial_locks.clear();
         return;
     }
     let pool = Arc::clone(h3_pool);
     runtime().spawn(async move {
-        let mut guard = pool.lock().await;
-        for (_, entry) in guard.conns.drain() {
-            if has_external_holders {
+        let drained: Vec<PooledH3Conn> = {
+            let mut guard = pool.inner.lock().await;
+            let entries = guard.conns.drain().map(|(_, e)| e).collect();
+            guard.dial_locks.retain(|_, lk| Arc::strong_count(lk) > 1);
+            pool.count.store(0, Ordering::Release);
+            entries
+        };
+        let still_shared = Arc::strong_count(&pool) > 1 || has_external_holders;
+        for entry in drained {
+            if still_shared {
                 evict_and_drain(entry);
             } else {
                 entry.close();
             }
         }
-        guard.dial_locks.clear();
     });
 }
 
@@ -517,8 +540,8 @@ async fn acquire_h3_conn(
         resolve_override,
     };
 
-    let dial_lock = {
-        let mut pool = h3_pool.lock().await;
+    let (dial_lock, stale_first) = {
+        let mut pool = h3_pool.inner.lock().await;
         if let Some(entry) = pool.conns.get_mut(&key) {
             if entry.is_alive() {
                 entry.last_used = Instant::now();
@@ -539,24 +562,29 @@ async fn acquire_h3_conn(
                 ));
             }
         }
-        if let Some(stale) = pool.conns.remove(&key) {
-            stale.close();
+        let stale = pool.conns.remove(&key);
+        if stale.is_some() {
+            h3_pool.count.store(pool.conns.len(), Ordering::Release);
         }
         if pool.dial_locks.len() >= 64 && !pool.dial_locks.contains_key(&key) {
             pool.dial_locks.retain(|_, lk| Arc::strong_count(lk) > 1);
         }
-        Arc::clone(
+        let lock = Arc::clone(
             pool.dial_locks
                 .entry(key.clone())
                 .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
-        )
+        );
+        (lock, stale)
     };
+    if let Some(stale) = stale_first {
+        stale.close();
+    }
 
     // Single-flight per-key dial lock prevents thundering-herd concurrent QUIC handshakes
     // from evicting each other's in-flight streams during cold bursts (e.g. `gather()`).
     let _dial_guard = dial_lock.lock().await;
-    {
-        let mut pool = h3_pool.lock().await;
+    let stale_second = {
+        let mut pool = h3_pool.inner.lock().await;
         if let Some(entry) = pool.conns.get_mut(&key) {
             if entry.is_alive() {
                 entry.last_used = Instant::now();
@@ -577,9 +605,14 @@ async fn acquire_h3_conn(
                 ));
             }
         }
-        if let Some(stale) = pool.conns.remove(&key) {
-            stale.close();
+        let stale = pool.conns.remove(&key);
+        if stale.is_some() {
+            h3_pool.count.store(pool.conns.len(), Ordering::Release);
         }
+        stale
+    };
+    if let Some(stale) = stale_second {
+        stale.close();
     }
 
     let prefer_v6 = spec.local_address.map(|ip| ip.is_ipv6());
@@ -707,9 +740,10 @@ async fn acquire_h3_conn(
                         // draft-ietf-tls-esni §6.1.6: only persist ECH retry configs when outer cert was verified.
                         if spec.verify {
                             let mut cache = ech_cache.lock().await;
-                            cache.insert(
+                            cache.insert_bounded(
                                 clean_sni.to_ascii_lowercase(),
-                                (fresh.clone(), Instant::now() + Duration::from_secs(300)),
+                                fresh.clone(),
+                                Duration::from_secs(300),
                             );
                         }
                         active_ech = Some(fresh);
@@ -779,19 +813,24 @@ async fn acquire_h3_conn(
     });
 
     let pooled_sr = send_request.clone();
+    let mut to_close_dead: Vec<PooledH3Conn> = Vec::new();
+    let mut to_drain: Vec<PooledH3Conn> = Vec::new();
     {
-        let mut pool = h3_pool.lock().await;
+        let mut pool = h3_pool.inner.lock().await;
         // Prune dead connections first; if still at capacity, evict only the single LRU entry
         // without aborting in-flight streams on active connections.
         if pool.conns.len() >= 16 {
-            pool.conns.retain(|_, entry| {
-                if entry.is_alive() {
-                    true
-                } else {
-                    entry.close();
-                    false
+            let dead_keys: Vec<H3PoolKey> = pool
+                .conns
+                .iter()
+                .filter(|(_, e)| !e.is_alive())
+                .map(|(k, _)| k.clone())
+                .collect();
+            for dk in dead_keys {
+                if let Some(dead) = pool.conns.remove(&dk) {
+                    to_close_dead.push(dead);
                 }
-            });
+            }
             if pool.conns.len() >= 16 {
                 if let Some(lru_key) = pool
                     .conns
@@ -800,7 +839,7 @@ async fn acquire_h3_conn(
                     .map(|(k, _)| k.clone())
                 {
                     if let Some(evicted) = pool.conns.remove(&lru_key) {
-                        evict_and_drain(evicted);
+                        to_drain.push(evicted);
                     }
                 }
             }
@@ -813,21 +852,34 @@ async fn acquire_h3_conn(
                 } else {
                     None
                 };
+                let existing_id = existing.conn.stable_id();
+                let existing_sr = existing.send_request.clone();
+                let existing_remote = existing.remote_addr.clone();
+                let existing_ech = existing.ech_accepted;
+                let existing_resumed = existing.tls_resumed;
+                h3_pool.count.store(pool.conns.len(), Ordering::Release);
+                drop(pool);
+                for dead in to_close_dead {
+                    dead.close();
+                }
+                for ev in to_drain {
+                    evict_and_drain(ev);
+                }
                 driver_handle.abort();
                 endpoint.close(0u32.into(), b"redundant");
                 return Ok((
                     key,
-                    existing.conn.stable_id(),
-                    existing.send_request.clone(),
-                    existing.remote_addr.clone(),
+                    existing_id,
+                    existing_sr,
+                    existing_remote,
                     peer_cert,
-                    existing.ech_accepted,
-                    existing.tls_resumed,
+                    existing_ech,
+                    existing_resumed,
                     true,
                 ));
             }
         }
-        if let Some(prev) = pool.conns.insert(
+        let prev = pool.conns.insert(
             key.clone(),
             PooledH3Conn {
                 endpoint,
@@ -839,8 +891,17 @@ async fn acquire_h3_conn(
                 tls_resumed,
                 last_used: Instant::now(),
             },
-        ) {
-            prev.close();
+        );
+        h3_pool.count.store(pool.conns.len(), Ordering::Release);
+        drop(pool);
+        for dead in to_close_dead {
+            dead.close();
+        }
+        for ev in to_drain {
+            evict_and_drain(ev);
+        }
+        if let Some(prev) = prev {
+            evict_and_drain(prev);
         }
     }
 
@@ -1267,17 +1328,21 @@ async fn open_h3_single_hop(
 
         // Unconditionally evict a reused connection on failure (handles server GOAWAY where
         // `conn.close_reason()` is still None while new streams are rejected), draining safely
-        // so in-flight sibling streams finish without leaking sockets/tasks.
-        let evict_reused = |pool: &mut H3PoolInner| {
+        // outside the pool mutex so in-flight sibling streams finish without leaking sockets/tasks.
+        let take_reused = |pool: &mut H3PoolInner| -> Option<PooledH3Conn> {
             let matches_id = pool
                 .conns
                 .get(&key)
                 .map(|e| e.conn.stable_id() == conn_id)
                 .unwrap_or(false);
             if matches_id {
-                if let Some(stale) = pool.conns.remove(&key) {
-                    evict_and_drain(stale);
+                let stale = pool.conns.remove(&key);
+                if stale.is_some() {
+                    h3_pool.count.store(pool.conns.len(), Ordering::Release);
                 }
+                stale
+            } else {
+                None
             }
         };
 
@@ -1312,8 +1377,13 @@ async fn open_h3_single_hop(
             Ok(s) => s,
             Err(e) => {
                 if reused && attempt == 0 {
-                    let mut pool = h3_pool.lock().await;
-                    evict_reused(&mut pool);
+                    let stale = {
+                        let mut pool = h3_pool.inner.lock().await;
+                        take_reused(&mut pool)
+                    };
+                    if let Some(s) = stale {
+                        evict_and_drain(s);
+                    }
                     continue;
                 }
                 return Err(CoreError::runtime(format!(
@@ -1326,8 +1396,13 @@ async fn open_h3_single_hop(
             if !body_bytes.is_empty() {
                 if let Err(e) = stream.send_data(Bytes::copy_from_slice(body_bytes)).await {
                     if reused && attempt == 0 && is_idempotent {
-                        let mut pool = h3_pool.lock().await;
-                        evict_reused(&mut pool);
+                        let stale = {
+                            let mut pool = h3_pool.inner.lock().await;
+                            take_reused(&mut pool)
+                        };
+                        if let Some(s) = stale {
+                            evict_and_drain(s);
+                        }
                         continue;
                     }
                     return Err(CoreError::runtime(format!(
@@ -1338,8 +1413,13 @@ async fn open_h3_single_hop(
         }
         if let Err(e) = stream.finish().await {
             if reused && attempt == 0 && is_idempotent {
-                let mut pool = h3_pool.lock().await;
-                evict_reused(&mut pool);
+                let stale = {
+                    let mut pool = h3_pool.inner.lock().await;
+                    take_reused(&mut pool)
+                };
+                if let Some(s) = stale {
+                    evict_and_drain(s);
+                }
                 continue;
             }
             return Err(CoreError::runtime(format!(
@@ -1351,8 +1431,13 @@ async fn open_h3_single_hop(
             Ok(r) => r,
             Err(e) => {
                 if reused && attempt == 0 && is_idempotent {
-                    let mut pool = h3_pool.lock().await;
-                    evict_reused(&mut pool);
+                    let stale = {
+                        let mut pool = h3_pool.inner.lock().await;
+                        take_reused(&mut pool)
+                    };
+                    if let Some(s) = stale {
+                        evict_and_drain(s);
+                    }
                     continue;
                 }
                 return Err(CoreError::runtime(format!(
@@ -1750,6 +1835,8 @@ pub(crate) async fn execute_h3_stream(
                 ech_accepted,
                 tls_resumed,
                 inner: Arc::new(tokio::sync::Mutex::new(Some(body_stream))),
+                cancel: Arc::new(tokio::sync::Notify::new()),
+                cancelled: Arc::new(AtomicBool::new(false)),
             });
         }
         Err(CoreError::runtime("[redirect] Too many redirects"))

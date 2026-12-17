@@ -1,5 +1,5 @@
 // Language: Rust 2021 | File: src/ws.rs | Target: Full-Duplex TLS-Impersonated Sync & Native Async WebSocket Bridge
-use crate::{net_py_err as net_err, runtime};
+use crate::{future_into_py_compat, net_py_err as net_err, runtime};
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use pyo3::exceptions::PyRuntimeError;
@@ -66,14 +66,19 @@ async fn recv_next_ws(
     cancel: Arc<Notify>,
     cancelled: Arc<AtomicBool>,
 ) -> PyResult<Option<(String, Vec<u8>)>> {
-    if cancelled.load(Ordering::Acquire) {
-        return Ok(None);
-    }
-    let mut guard = stream.lock().await;
-    // Register Notify waiter BEFORE checking `cancelled` to eliminate lost-wakeup race.
+    // Register Notify waiter BEFORE checking `cancelled` or waiting on `stream.lock()`
+    // to eliminate lost-wakeup races and unblock queued readers immediately on `close()`.
     let notified = cancel.notified();
     tokio::pin!(notified);
     notified.as_mut().enable();
+    if cancelled.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    let mut guard = tokio::select! {
+        biased;
+        _ = &mut notified => return Ok(None),
+        g = stream.lock() => g,
+    };
     if cancelled.load(Ordering::Acquire) {
         guard.take();
         return Ok(None);
@@ -187,7 +192,7 @@ impl NativeWebSocket {
         let sink = Arc::clone(&self.sink);
         let cancel = Arc::clone(&self.cancel);
         let cancelled = Arc::clone(&self.cancelled);
-        pyo3_async_runtimes::tokio::future_into_py(
+        future_into_py_compat(
             py,
             send_ws_msg(sink, cancel, cancelled, Message::text(text)),
         )
@@ -206,7 +211,7 @@ impl NativeWebSocket {
         let sink = Arc::clone(&self.sink);
         let cancel = Arc::clone(&self.cancel);
         let cancelled = Arc::clone(&self.cancelled);
-        pyo3_async_runtimes::tokio::future_into_py(
+        future_into_py_compat(
             py,
             send_ws_msg(sink, cancel, cancelled, Message::binary(data)),
         )
@@ -227,7 +232,7 @@ impl NativeWebSocket {
         let sink = Arc::clone(&self.sink);
         let cancel = Arc::clone(&self.cancel);
         let cancelled = Arc::clone(&self.cancelled);
-        pyo3_async_runtimes::tokio::future_into_py(
+        future_into_py_compat(
             py,
             send_ws_msg(sink, cancel, cancelled, Message::ping(data)),
         )
@@ -247,7 +252,7 @@ impl NativeWebSocket {
         let stream = Arc::clone(&self.stream);
         let cancel = Arc::clone(&self.cancel);
         let cancelled = Arc::clone(&self.cancelled);
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        future_into_py_compat(py, async move {
             let res = recv_next_ws(stream, cancel, cancelled).await?;
             Ok(Python::with_gil(|py| {
                 res.map(|(k, b)| (k, PyBytes::new(py, &b).unbind()))
@@ -275,7 +280,7 @@ impl NativeWebSocket {
         let cancel = Arc::clone(&self.cancel);
         let cancelled = Arc::clone(&self.cancelled);
         let reason_str = reason.to_string();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        future_into_py_compat(py, async move {
             close_ws_sink(sink, stream, cancel, cancelled, code, reason_str).await;
             Ok(())
         })

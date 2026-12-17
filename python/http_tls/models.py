@@ -679,6 +679,7 @@ class Cookies(dict):
         on_delete: Optional[Callable[[str, Optional[str], Optional[str]], None]] = None,
     ) -> None:
         super().__init__(initial or {})
+        self._lock = _threading.RLock()
         self._on_clear = on_clear
         self._on_set = on_set
         self._on_delete = on_delete
@@ -686,6 +687,27 @@ class Cookies(dict):
         self._unscoped: Dict[str, str] = dict(initial or {})
         # Domain/path-scoped cookies: (domain, path, name) -> metadata dict
         self._scoped: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+
+    def __reduce__(self) -> Tuple[Any, ...]:
+        return (self.__class__, (), self.__getstate__())
+
+    def __getstate__(self) -> Dict[str, Any]:
+        with self._lock:
+            return {
+                "_items": dict(super().items()),
+                "_unscoped": dict(self._unscoped),
+                "_scoped": {k: dict(v) for k, v in self._scoped.items()},
+            }
+
+    def __setstate__(self, state: Dict[str, Any]) -> None:
+        self._lock = _threading.RLock()
+        self._on_clear = None
+        self._on_set = None
+        self._on_delete = None
+        super().clear()
+        super().update(state.get("_items", {}))
+        self._unscoped = dict(state.get("_unscoped", {}))
+        self._scoped = {k: dict(v) for k, v in state.get("_scoped", {}).items()}
 
     @staticmethod
     def _norm_domain(domain: Optional[str]) -> str:
@@ -720,13 +742,91 @@ class Cookies(dict):
         if super().__contains__(name):
             super().__delitem__(name)
 
+    def __getitem__(self, name: str) -> str:
+        with self._lock:
+            return super().__getitem__(name)
+
+    def __contains__(self, name: object) -> bool:
+        with self._lock:
+            return super().__contains__(name)
+
+    def __len__(self) -> int:
+        with self._lock:
+            return super().__len__()
+
+    def __iter__(self) -> Iterator[str]:
+        with self._lock:
+            snap = list(super().keys())
+        return iter(snap)
+
+    def keys(self) -> Any:  # type: ignore[override]
+        with self._lock:
+            return dict(super().items()).keys()
+
+    def values(self) -> Any:  # type: ignore[override]
+        with self._lock:
+            return dict(super().items()).values()
+
+    def items(self) -> Any:  # type: ignore[override]
+        with self._lock:
+            return dict(super().items()).items()
+
+    def copy(self) -> "Cookies":
+        with self._lock:
+            out = Cookies(dict(super().items()))
+            out._unscoped = dict(self._unscoped)
+            out._scoped = {k: dict(v) for k, v in self._scoped.items()}
+            return out
+
+    def __or__(self, other: Any) -> Any:
+        if not isinstance(other, dict):
+            return NotImplemented
+        out = self.copy()
+        out.update(other)
+        return out
+
+    def __ror__(self, other: Any) -> Any:
+        if not isinstance(other, dict):
+            return NotImplemented
+        out = Cookies(other)
+        with self._lock:
+            out.update(dict(super().items()))
+        return out
+
+    def __ior__(self, other: Any) -> "Cookies":
+        if not isinstance(other, dict) and not hasattr(other, "items"):
+            return NotImplemented
+        self.update(other)
+        return self
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, Cookies):
+            with self._lock:
+                lhs = dict(super().items())
+            with other._lock:
+                rhs = dict(dict.items(other))
+            return lhs == rhs
+        if isinstance(other, dict):
+            with self._lock:
+                return dict(super().items()) == other
+        return NotImplemented
+
+    def __ne__(self, other: object) -> bool:
+        eq = self.__eq__(other)
+        return NotImplemented if eq is NotImplemented else not eq
+
+    def __repr__(self) -> str:
+        with self._lock:
+            return repr(dict(super().items()))
+
     def __setitem__(self, name: str, value: str) -> None:
         self.set(name, value)
 
     def __delitem__(self, name: str) -> None:
-        if not super().__contains__(name):
-            raise KeyError(name)
-        self.delete(name)
+        with self._lock:
+            if not super().__contains__(name):
+                raise KeyError(name)
+            self.delete(name)
 
     def update(self, other: Any = None, **kwargs: Any) -> None:  # type: ignore[override]
         items: List[Tuple[Any, Any]] = []
@@ -736,66 +836,73 @@ class Cookies(dict):
             else:
                 items.extend(other)
         items.extend(kwargs.items())
-        for k, v in items:
-            self.set(str(k), str(v))
+        with self._lock:
+            for k, v in items:
+                self.set(str(k), str(v))
 
     def pop(self, name: str, *args: Any) -> Any:  # type: ignore[override]
         if len(args) > 1:
             raise TypeError(f"pop expected at most 2 arguments, got {1 + len(args)}")
-        if super().__contains__(name):
-            val = super().__getitem__(name)
-            self.delete(name)
-            return val
+        with self._lock:
+            if super().__contains__(name):
+                val = super().__getitem__(name)
+                self.delete(name)
+                return val
         if args:
             return args[0]
         raise KeyError(name)
 
     def popitem(self) -> Tuple[str, str]:  # type: ignore[override]
-        if not len(self):
-            raise KeyError("popitem(): dictionary is empty")
-        name = next(reversed(list(super().keys())))
-        val = super().__getitem__(name)
-        self.delete(name)
-        return (name, val)
+        with self._lock:
+            if not super().__len__():
+                raise KeyError("popitem(): dictionary is empty")
+            name = next(reversed(list(super().keys())))
+            val = super().__getitem__(name)
+            self.delete(name)
+            return (name, val)
 
     def setdefault(self, name: str, default: str = "") -> str:  # type: ignore[override]
-        if super().__contains__(name):
-            return super().__getitem__(name)
-        self.set(name, default)
-        return default
+        with self._lock:
+            if super().__contains__(name):
+                return super().__getitem__(name)
+            self.set(name, default)
+            return default
 
     def _sync_from_response(
         self,
         resp_cookies: Dict[str, str],
-        jar_entries: Optional[Sequence[Tuple[str, str, str, str, bool, bool]]] = None,
+        jar_entries: Optional[Any] = None,
     ) -> None:
         """Synchronize domain/path-scoped cookies from the Rust cookie jar without polluting unscoped defaults."""
-        if jar_entries is not None:
-            self._scoped.clear()
-            super().clear()
-            for k, v in self._unscoped.items():
+        with self._lock:
+            entries = jar_entries() if callable(jar_entries) else jar_entries
+            if entries is not None:
+                self._scoped.clear()
+                super().clear()
+                for k, v in self._unscoped.items():
+                    super().__setitem__(k, v)
+                for name, val, dom, cpath, sec, ho in entries:
+                    d_norm = self._norm_domain(dom)
+                    p_norm = cpath or "/"
+                    self._scoped[(d_norm, p_norm, name)] = {
+                        "name": name,
+                        "value": val,
+                        "domain": d_norm,
+                        "path": p_norm,
+                        "secure": sec,
+                        "httpOnly": ho,
+                    }
+                    super().__setitem__(name, val)
+            for k, v in resp_cookies.items():
                 super().__setitem__(k, v)
-            for name, val, dom, cpath, sec, ho in jar_entries:
-                d_norm = self._norm_domain(dom)
-                p_norm = cpath or "/"
-                self._scoped[(d_norm, p_norm, name)] = {
-                    "name": name,
-                    "value": val,
-                    "domain": d_norm,
-                    "path": p_norm,
-                    "secure": sec,
-                    "httpOnly": ho,
-                }
-                super().__setitem__(name, val)
-        for k, v in resp_cookies.items():
-            super().__setitem__(k, v)
 
     def clear(self) -> None:
-        super().clear()
-        self._unscoped.clear()
-        self._scoped.clear()
-        if self._on_clear is not None:
-            self._on_clear()
+        with self._lock:
+            super().clear()
+            self._unscoped.clear()
+            self._scoped.clear()
+            if self._on_clear is not None:
+                self._on_clear()
 
     def set(
         self,
@@ -808,27 +915,28 @@ class Cookies(dict):
     ) -> None:
         d_norm = self._norm_domain(domain)
         p_norm = (path or "/").strip() or "/"
-        if d_norm:
-            self._scoped[(d_norm, p_norm, name)] = {
-                "name": name,
-                "value": value,
-                "domain": d_norm,
-                "path": p_norm,
-                "secure": secure,
-                "httpOnly": http_only,
-            }
-            if self._on_set is not None:
-                self._on_set(name, value, d_norm, p_norm, secure, http_only)
-            super().__setitem__(name, value)
-        else:
-            # Clear shadowed scoped entries for the same name so unscoped overrides take effect
-            stale = [k for k in self._scoped if k[2] == name]
-            for k in stale:
-                del self._scoped[k]
-            if stale and self._on_delete is not None:
-                self._on_delete(name, None, None)
-            self._unscoped[name] = value
-            super().__setitem__(name, value)
+        with self._lock:
+            if d_norm:
+                self._scoped[(d_norm, p_norm, name)] = {
+                    "name": name,
+                    "value": value,
+                    "domain": d_norm,
+                    "path": p_norm,
+                    "secure": secure,
+                    "httpOnly": http_only,
+                }
+                if self._on_set is not None:
+                    self._on_set(name, value, d_norm, p_norm, secure, http_only)
+                super().__setitem__(name, value)
+            else:
+                # Clear shadowed scoped entries for the same name so unscoped overrides take effect
+                stale = [k for k in self._scoped if k[2] == name]
+                for k in stale:
+                    del self._scoped[k]
+                if stale and self._on_delete is not None:
+                    self._on_delete(name, None, None)
+                self._unscoped[name] = value
+                super().__setitem__(name, value)
 
     def get(
         self,
@@ -837,63 +945,66 @@ class Cookies(dict):
         domain: Optional[str] = None,
         path: Optional[str] = None,
     ) -> Any:
-        if domain is not None or path is not None:
-            d_norm = self._norm_domain(domain) if domain is not None else None
-            best_score: Optional[Tuple[int, int, int]] = None
-            best_val: Any = None
-            for idx, ((cdom, cpath, cname), rec) in enumerate(self._scoped.items()):
-                if cname != name:
-                    continue
-                if d_norm is not None and not self._domain_matches(d_norm, cdom):
-                    continue
-                if path is not None and not self._path_matches(path, cpath):
-                    continue
-                # RFC 6265 §5.4: longer matching path and more specific domain take precedence.
-                score = (len(cpath), len(cdom), idx)
-                if best_score is None or score > best_score:
-                    best_score = score
-                    best_val = rec["value"]
-            if best_score is not None:
-                return best_val
-            if d_norm is None and name in self._unscoped:
-                return self._unscoped[name]
-            return default
-        return super().get(name, default)
+        with self._lock:
+            if domain is not None or path is not None:
+                d_norm = self._norm_domain(domain) if domain is not None else None
+                best_score: Optional[Tuple[int, int, int]] = None
+                best_val: Any = None
+                for idx, ((cdom, cpath, cname), rec) in enumerate(self._scoped.items()):
+                    if cname != name:
+                        continue
+                    if d_norm is not None and not self._domain_matches(d_norm, cdom):
+                        continue
+                    if path is not None and not self._path_matches(path, cpath):
+                        continue
+                    # RFC 6265 §5.4: longer matching path and more specific domain take precedence.
+                    score = (len(cpath), len(cdom), idx)
+                    if best_score is None or score > best_score:
+                        best_score = score
+                        best_val = rec["value"]
+                if best_score is not None:
+                    return best_val
+                if d_norm is None and name in self._unscoped:
+                    return self._unscoped[name]
+                return default
+            return super().get(name, default)
 
     def delete(self, name: str, domain: Optional[str] = None, path: Optional[str] = None) -> None:
         d_norm = self._norm_domain(domain) if domain is not None else None
-        if d_norm is None and path is None:
-            self._unscoped.pop(name, None)
-        to_remove = [
-            key
-            for key in self._scoped
-            if key[2] == name
-            and (d_norm is None or key[0] == d_norm)
-            and (path is None or key[1] == path)
-        ]
-        for key in to_remove:
-            del self._scoped[key]
-        if self._on_delete is not None:
-            self._on_delete(name, d_norm, path)
-        self._refresh_view_key(name)
+        with self._lock:
+            if d_norm is None and path is None:
+                self._unscoped.pop(name, None)
+            to_remove = [
+                key
+                for key in self._scoped
+                if key[2] == name
+                and (d_norm is None or key[0] == d_norm)
+                and (path is None or key[1] == path)
+            ]
+            for key in to_remove:
+                del self._scoped[key]
+            if self._on_delete is not None:
+                self._on_delete(name, d_norm, path)
+            self._refresh_view_key(name)
 
     def list_records(self) -> List[Dict[str, Any]]:
         """Return all cookie records (scoped + unscoped) as a list of metadata dicts."""
-        out: List[Dict[str, Any]] = [dict(rec) for rec in self._scoped.values()]
-        scoped_names = {k[2] for k in self._scoped}
-        for name, val in self._unscoped.items():
-            if name not in scoped_names:
-                out.append(
-                    {
-                        "name": name,
-                        "value": val,
-                        "domain": "",
-                        "path": "/",
-                        "secure": False,
-                        "httpOnly": False,
-                    }
-                )
-        return out
+        with self._lock:
+            out: List[Dict[str, Any]] = [dict(rec) for rec in self._scoped.values()]
+            scoped_names = {k[2] for k in self._scoped}
+            for name, val in self._unscoped.items():
+                if name not in scoped_names:
+                    out.append(
+                        {
+                            "name": name,
+                            "value": val,
+                            "domain": "",
+                            "path": "/",
+                            "secure": False,
+                            "httpOnly": False,
+                        }
+                    )
+            return out
 
     def get_dict(
         self,
@@ -903,42 +1014,44 @@ class Cookies(dict):
         is_https: Optional[bool] = None,
     ) -> Dict[str, str]:
         """Return cookies as a dictionary, optionally filtered by `domain` and `path` (requests-compatible)."""
-        if domain is None and path is None and is_https is None:
-            return dict(self)
-        d_norm = self._norm_domain(domain) if domain is not None else None
-        out: Dict[str, str] = {}
-        if d_norm is None:
-            out.update(self._unscoped)
-        best_scores: Dict[str, Tuple[int, int, int]] = {}
-        for idx, ((cdom, cpath, cname), rec) in enumerate(self._scoped.items()):
-            if d_norm is not None and not self._domain_matches(d_norm, cdom):
-                continue
-            if path is not None and not self._path_matches(path, cpath):
-                continue
-            if is_https is False and rec.get("secure"):
-                continue
-            score = (len(cpath), len(cdom), idx)
-            prev = best_scores.get(cname)
-            if prev is None or score > prev:
-                best_scores[cname] = score
-                out[cname] = rec["value"]
-        return out
+        with self._lock:
+            if domain is None and path is None and is_https is None:
+                return dict(super().items())
+            d_norm = self._norm_domain(domain) if domain is not None else None
+            out: Dict[str, str] = {}
+            if d_norm is None:
+                out.update(self._unscoped)
+            best_scores: Dict[str, Tuple[int, int, int]] = {}
+            for idx, ((cdom, cpath, cname), rec) in enumerate(self._scoped.items()):
+                if d_norm is not None and not self._domain_matches(d_norm, cdom):
+                    continue
+                if path is not None and not self._path_matches(path, cpath):
+                    continue
+                if is_https is False and rec.get("secure"):
+                    continue
+                score = (len(cpath), len(cdom), idx)
+                prev = best_scores.get(cname)
+                if prev is None or score > prev:
+                    best_scores[cname] = score
+                    out[cname] = rec["value"]
+            return out
 
     def unscoped_for_url(self, url: str, extra: Optional[Dict[str, str]] = None) -> Optional[Dict[str, str]]:
         """Return only unscoped default cookies (not overshadowed by domain-scoped jar entries) + explicit request cookies."""
-        if not self._unscoped and not extra:
-            return None
         parsed = urlparse(url)
         host = (parsed.hostname or "").lower()
         req_path = parsed.path or "/"
-        scoped_for_host = {
-            cname
-            for (cdom, cpath, cname) in self._scoped
-            if cdom and self._domain_matches(host, cdom) and self._path_matches(req_path, cpath)
-        }
-        out: Dict[str, str] = {
-            k: v for k, v in self._unscoped.items() if k not in scoped_for_host
-        }
+        with self._lock:
+            if not self._unscoped and not extra:
+                return None
+            scoped_for_host = {
+                cname
+                for (cdom, cpath, cname) in self._scoped
+                if cdom and self._domain_matches(host, cdom) and self._path_matches(req_path, cpath)
+            }
+            out: Dict[str, str] = {
+                k: v for k, v in self._unscoped.items() if k not in scoped_for_host
+            }
         if extra:
             out.update(extra)
         return out or None
@@ -1020,6 +1133,7 @@ class Response:
         self.tls_resumed: bool = tls_resumed
         self._raw_chunks = raw_chunks
         self._async_stream = async_stream
+        self._active_async_stream: Optional[Any] = None
         self._closer = closer
         if raw_chunks is not None or async_stream is not None:
             self._content: Optional[bytes] = None
@@ -1029,11 +1143,54 @@ class Response:
             self._content = text.encode(_safe_encoding(self._encoding), errors="replace") if text is not None else b""
         else:
             self._content = bytes(content)
+        self._state_lock = _threading.RLock()
+        self._content_lock = _threading.Lock()
+        self._aread_lock: Optional[asyncio.Lock] = None
+        self._aread_lock_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._encoding_gen: int = 0
         self._text: Optional[str] = text
         self._text_encoding: Optional[str] = self._encoding if text is not None else None
         self._num_bytes_downloaded: int = len(self._content) if self._content is not None else 0
         self._doc_cache: Optional[Any] = None
         self._json_cache: Optional[Any] = None
+
+    def __getstate__(self) -> Dict[str, Any]:
+        with self._state_lock:
+            if self._content is None:
+                raise TypeError("Cannot pickle an unconsumed streaming Response; call resp.read() first")
+            return {
+                "status_code": self.status_code,
+                "headers": self.headers,
+                "url": self.url,
+                "_encoding": self._encoding,
+                "elapsed": self.elapsed,
+                "cookies": self.cookies,
+                "http_version": self.http_version,
+                "remote_addr": self.remote_addr,
+                "peer_certificate": self.peer_certificate,
+                "history": self.history,
+                "proxy": self.proxy,
+                "ech_accepted": self.ech_accepted,
+                "tls_resumed": self.tls_resumed,
+                "_content": self._content,
+                "_text": self._text,
+                "_text_encoding": self._text_encoding,
+                "_num_bytes_downloaded": self._num_bytes_downloaded,
+            }
+
+    def __setstate__(self, state: Dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        self._state_lock = _threading.RLock()
+        self._content_lock = _threading.Lock()
+        self._aread_lock = None
+        self._aread_lock_loop = None
+        self._encoding_gen = 0
+        self._raw_chunks = None
+        self._async_stream = None
+        self._active_async_stream = None
+        self._closer = None
+        self._doc_cache = None
+        self._json_cache = None
 
     @property
     def encoding(self) -> Optional[str]:
@@ -1041,36 +1198,49 @@ class Response:
 
     @encoding.setter
     def encoding(self, value: Optional[str]) -> None:
-        if value != self._encoding:
-            self._encoding = value
-            if self._content is not None:
-                self._text = None
-                self._text_encoding = None
-                self._doc_cache = None
-                self._json_cache = None
+        with self._state_lock:
+            if value != self._encoding:
+                self._encoding = value
+                self._encoding_gen += 1
+                if self._content is not None:
+                    self._text = None
+                    self._text_encoding = None
+                    self._doc_cache = None
+                    self._json_cache = None
 
     @property
     def content(self) -> bytes:
-        if self._content is None:
-            self._content = b"".join(self._drain())
-        return self._content
+        cached = self._content
+        if cached is not None:
+            return cached
+        with self._content_lock:
+            if self._content is None:
+                self._content = b"".join(self._drain())
+            return self._content
 
     @property
     def text(self) -> str:
-        eff_enc = _safe_encoding(self._encoding)
-        if self._text is None or (self._content is not None and self._text_encoding != eff_enc):
-            self._text = self.content.decode(eff_enc, errors="replace")
-            self._text_encoding = eff_enc
-        return self._text
+        raw = self.content
+        with self._state_lock:
+            eff_enc = _safe_encoding(self._encoding)
+            if self._text is None or self._text_encoding != eff_enc:
+                self._text = raw.decode(eff_enc, errors="replace")
+                self._text_encoding = eff_enc
+            return self._text
 
     @property
     def apparent_encoding(self) -> str:
         return self._encoding or "utf-8"
 
     def _drain(self) -> Iterator[bytes]:
-        if self._raw_chunks is None:
-            if self._async_stream is not None:
+        with self._state_lock:
+            chunks, self._raw_chunks = self._raw_chunks, None
+            stream = None
+            if chunks is None and self._async_stream is not None:
                 stream, self._async_stream = self._async_stream, None
+                self._active_async_stream = stream
+        if chunks is None:
+            if stream is not None:
                 try:
                     while True:
                         try:
@@ -1083,6 +1253,9 @@ class Response:
                             self._num_bytes_downloaded += len(chunk)
                             yield chunk
                 finally:
+                    with self._state_lock:
+                        if self._active_async_stream is stream:
+                            self._active_async_stream = None
                     try:
                         stream.close()
                     except Exception:
@@ -1090,7 +1263,6 @@ class Response:
                     self.close()
                 return
             raise RuntimeError("The content for this response was already consumed")
-        chunks, self._raw_chunks = self._raw_chunks, None
         try:
             for chunk in chunks:
                 if chunk:
@@ -1132,11 +1304,14 @@ class Response:
             for i in range(0, len(data), step):
                 yield data[i:i + step]
             return
-        if self._async_stream is None:
+        with self._state_lock:
+            stream, self._async_stream = self._async_stream, None
+            if stream is not None:
+                self._active_async_stream = stream
+        if stream is None:
             for chunk in self.iter_content(chunk_size=chunk_size):
                 yield chunk
             return
-        stream, self._async_stream = self._async_stream, None
         buf = bytearray()
         try:
             while True:
@@ -1160,10 +1335,14 @@ class Response:
             if buf:
                 yield bytes(buf)
         finally:
-            try:
-                await stream.aclose()
-            except Exception:
-                pass
+            with self._state_lock:
+                if self._active_async_stream is stream:
+                    self._active_async_stream = None
+            if stream is not None:
+                try:
+                    await stream.aclose()
+                except Exception:
+                    pass
             await self.aclose()
 
     async def aiter_lines(self) -> AsyncIterator[str]:
@@ -1247,13 +1426,16 @@ class Response:
                 yield from pending.splitlines()
 
     def close(self) -> None:
-        if self._async_stream is not None:
+        with self._state_lock:
             s, self._async_stream = self._async_stream, None
+            active, self._active_async_stream = self._active_async_stream, None
+            closer, self._closer = self._closer, None
+        target = s or active
+        if target is not None:
             try:
-                s.close()
+                target.close()
             except Exception:
                 pass
-        closer, self._closer = self._closer, None
         if closer is not None:
             try:
                 closer()
@@ -1261,13 +1443,16 @@ class Response:
                 pass
 
     async def aclose(self) -> None:
-        if self._async_stream is not None:
+        with self._state_lock:
             s, self._async_stream = self._async_stream, None
+            active, self._active_async_stream = self._active_async_stream, None
+            closer, self._closer = self._closer, None
+        target = s or active
+        if target is not None:
             try:
-                await s.aclose()
+                await target.aclose()
             except Exception:
                 pass
-        closer, self._closer = self._closer, None
         if closer is not None:
             try:
                 closer()
@@ -1318,10 +1503,20 @@ class Response:
         return self.content
 
     async def aread(self) -> bytes:
-        if self._content is None:
-            chunks = [c async for c in self.aiter_bytes()]
-            self._content = b"".join(chunks)
-        return self._content
+        cached = self._content
+        if cached is not None:
+            return cached
+        loop = asyncio.get_running_loop()
+        with self._state_lock:
+            if self._aread_lock is None or self._aread_lock_loop is not loop:
+                self._aread_lock = asyncio.Lock()
+                self._aread_lock_loop = loop
+            lock = self._aread_lock
+        async with lock:
+            if self._content is None:
+                chunks = [c async for c in self.aiter_bytes()]
+                self._content = b"".join(chunks)
+            return self._content
 
     async def acontent(self) -> bytes:
         """Asynchronously read response bytes (curl_cffi compatible)."""
@@ -1330,11 +1525,12 @@ class Response:
     async def atext(self) -> str:
         """Asynchronously read and decode response text (curl_cffi compatible)."""
         raw = await self.aread()
-        eff_enc = _safe_encoding(self._encoding)
-        if self._text is None or self._text_encoding != eff_enc:
-            self._text = raw.decode(eff_enc, errors="replace")
-            self._text_encoding = eff_enc
-        return self._text
+        with self._state_lock:
+            eff_enc = _safe_encoding(self._encoding)
+            if self._text is None or self._text_encoding != eff_enc:
+                self._text = raw.decode(eff_enc, errors="replace")
+                self._text_encoding = eff_enc
+            return self._text
 
     def iter_bytes(self, chunk_size: Optional[int] = None) -> Iterator[bytes]:
         """Iterate over response bytes (httpx compatible)."""
@@ -1604,9 +1800,17 @@ class Response:
     def _get_doc(self) -> Any:
         if _rust_parse_html is None:
             raise RuntimeError("Rust native HTML5 engine '_core' not compiled.")
-        if self._doc_cache is None:
-            self._doc_cache = _rust_parse_html(self.text)
-        return self._doc_cache
+        with self._state_lock:
+            if self._doc_cache is not None:
+                return self._doc_cache
+            gen_before = self._encoding_gen
+        txt = self.text
+        parsed = _rust_parse_html(txt)
+        with self._state_lock:
+            if self._doc_cache is None and self._encoding_gen == gen_before:
+                self._doc_cache = parsed
+                return parsed
+            return self._doc_cache if self._doc_cache is not None else parsed
 
     @property
     def html_doc(self) -> Any:
@@ -1696,9 +1900,17 @@ class Response:
     def _get_json_doc(self) -> Any:
         if _rust_parse_json is None:
             raise RuntimeError("Rust native JSON engine '_core' not compiled.")
-        if self._json_cache is None:
-            self._json_cache = _rust_parse_json(self.text)
-        return self._json_cache
+        with self._state_lock:
+            if self._json_cache is not None:
+                return self._json_cache
+            gen_before = self._encoding_gen
+        txt = self.text
+        parsed = _rust_parse_json(txt)
+        with self._state_lock:
+            if self._json_cache is None and self._encoding_gen == gen_before:
+                self._json_cache = parsed
+                return parsed
+            return self._json_cache if self._json_cache is not None else parsed
 
     @property
     def json_doc(self) -> Any:
@@ -1765,7 +1977,8 @@ class WebSocket:
         self._reconnect_delay = max(0.05, float(reconnect_delay))
         self._closed = False
         self._stop_hb = _threading.Event()
-        self._reconnect_lock = _threading.Lock()
+        self._state_lock = _threading.Lock()
+        self._reconnect_lock = _threading.RLock()
         self._hb_thread: Optional[_threading.Thread] = None
         self.reconnect_count: int = 0
         self.status_code: int = native.status_code
@@ -1803,18 +2016,39 @@ class WebSocket:
         self.headers = CaseInsensitiveDict(native.headers)
         self.protocol = native.protocol
 
-    def reconnect(self) -> None:
-        """Manually re-establish the underlying WebSocket connection."""
+    def _reconnect_locked(self, *, allow_if_closed: bool) -> bool:
         if self._connector is None:
             raise RuntimeError("WebSocket was not created with a reconnectable connector")
+        with self._state_lock:
+            if not allow_if_closed and self._closed:
+                return False
+            old_ws = self._ws
         try:
-            self._ws.close(1000, "")
+            old_ws.close(1000, "")
         except Exception:
             pass
         native = self._connector()
-        self._closed = False
-        self._apply_native(native)
-        self.reconnect_count += 1
+        with self._state_lock:
+            if not allow_if_closed and self._closed:
+                discard = True
+            else:
+                self._closed = False
+                self._apply_native(native)
+                self.reconnect_count += 1
+                discard = False
+        if discard:
+            # `close()` ran concurrently while reconnecting; close and discard instead of resurrecting.
+            try:
+                native.close(1000, "")
+            except Exception:
+                pass
+            return False
+        return True
+
+    def reconnect(self) -> None:
+        """Manually re-establish the underlying WebSocket connection."""
+        with self._reconnect_lock:
+            self._reconnect_locked(allow_if_closed=True)
 
     def _try_reconnect(self, failed_ws: Any = None) -> bool:
         if not self._auto_reconnect or self._closed or self._connector is None:
@@ -1832,8 +2066,7 @@ class WebSocket:
                 if self._stop_hb.wait(delay):
                     return False
                 try:
-                    self.reconnect()
-                    return True
+                    return self._reconnect_locked(allow_if_closed=False)
                 except Exception as exc:
                     last_exc = exc
             if last_exc is not None:
@@ -1901,12 +2134,17 @@ class WebSocket:
         return None if txt is None else _json.loads(txt)
 
     def close(self, code: int = 1000, reason: str = "") -> None:
-        self._closed = True
+        with self._state_lock:
+            self._closed = True
+            cur_ws = self._ws
         self._stop_hb.set()
         try:
-            self._ws.close(code, reason)
+            cur_ws.close(code, reason)
         except Exception:
             pass
+        hb = self._hb_thread
+        if hb is not None and hb.is_alive() and _threading.current_thread() is not hb:
+            hb.join(timeout=1.0)
 
     def __enter__(self) -> "WebSocket":
         return self
@@ -1941,6 +2179,9 @@ class AsyncWebSocket:
         self._closed = False
         self._hb_task: Optional[asyncio.Task[None]] = None
         self._reconnect_lock: Optional[asyncio.Lock] = None
+        self._reconnect_lock_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._close_event: Optional[asyncio.Event] = None
+        self._close_event_loop: Optional[asyncio.AbstractEventLoop] = None
         self.reconnect_count: int = 0
         self.status_code: int = native.status_code
         self.headers = CaseInsensitiveDict(native.headers)
@@ -1984,40 +2225,75 @@ class AsyncWebSocket:
         self.headers = CaseInsensitiveDict(native.headers)
         self.protocol = native.protocol
 
-    async def reconnect(self) -> None:
-        """Manually re-establish the underlying async WebSocket connection."""
+    async def _reconnect_locked(self, *, allow_if_closed: bool) -> bool:
         if self._connector is None:
             raise RuntimeError("AsyncWebSocket was not created with a reconnectable connector")
+        if not allow_if_closed and self._closed:
+            return False
         try:
             await self._ws.aclose(1000, "")
         except Exception:
             pass
         native = await self._connector()
+        if not allow_if_closed and self._closed:
+            # `close()` ran concurrently while reconnecting; close and discard instead of resurrecting.
+            try:
+                await native.aclose(1000, "")
+            except Exception:
+                pass
+            return False
         self._closed = False
         self._apply_native(native)
         self.reconnect_count += 1
+        return True
+
+    def _get_reconnect_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if self._reconnect_lock is None or self._reconnect_lock_loop is not loop:
+            self._reconnect_lock = asyncio.Lock()
+            self._reconnect_lock_loop = loop
+        return self._reconnect_lock
+
+    def _get_close_event(self) -> asyncio.Event:
+        loop = asyncio.get_running_loop()
+        if self._close_event is None or self._close_event_loop is not loop:
+            self._close_event = asyncio.Event()
+            self._close_event_loop = loop
+            if self._closed:
+                self._close_event.set()
+        return self._close_event
+
+    async def reconnect(self) -> None:
+        """Manually re-establish the underlying async WebSocket connection."""
+        async with self._get_reconnect_lock():
+            if await self._reconnect_locked(allow_if_closed=True):
+                if self._close_event is not None:
+                    self._close_event.clear()
 
     async def _try_reconnect(self, failed_ws: Any = None) -> bool:
         if not self._auto_reconnect or self._closed or self._connector is None:
             return False
-        if self._reconnect_lock is None:
-            self._reconnect_lock = asyncio.Lock()
-        async with self._reconnect_lock:
+        async with self._get_reconnect_lock():
             if self._closed:
                 return False
             if failed_ws is not None and self._ws is not failed_ws:
                 return True
             last_exc: Optional[BaseException] = None
+            close_ev = self._get_close_event()
             for attempt in range(self._max_reconnects):
                 if self._closed:
                     return False
                 delay = min(self._reconnect_delay * (2.0 ** attempt), 30.0)
-                await asyncio.sleep(delay)
+                try:
+                    await asyncio.wait_for(close_ev.wait(), timeout=delay)
+                    # `close()` fired during backoff wait; abort immediately.
+                    return False
+                except asyncio.TimeoutError:
+                    pass
                 if self._closed:
                     return False
                 try:
-                    await self.reconnect()
-                    return True
+                    return await self._reconnect_locked(allow_if_closed=False)
                 except Exception as exc:
                     last_exc = exc
             if last_exc is not None:
@@ -2087,6 +2363,11 @@ class AsyncWebSocket:
 
     async def close(self, code: int = 1000, reason: str = "") -> None:
         self._closed = True
+        if self._close_event is not None:
+            try:
+                self._close_event.set()
+            except Exception:
+                pass
         if self._hb_task is not None:
             self._hb_task.cancel()
             try:

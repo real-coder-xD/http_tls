@@ -14,8 +14,41 @@ use wreq::{Client, Proxy};
 
 pub const DEFAULT_DOH_URL: &str = "https://cloudflare-dns.com/dns-query";
 
-pub type EchCache = Arc<Mutex<HashMap<String, (Vec<u8>, Instant)>>>;
-type AddrCache = Arc<Mutex<HashMap<String, (Vec<IpAddr>, Instant)>>>;
+#[derive(Default)]
+pub struct EchCacheInner {
+    entries: HashMap<String, (Vec<u8>, Instant)>,
+    inflight: HashMap<String, Arc<Mutex<()>>>,
+}
+
+impl EchCacheInner {
+    pub fn insert_bounded(&mut self, host: String, bytes: Vec<u8>, ttl: Duration) {
+        let now = Instant::now();
+        if self.entries.len() >= 256 && !self.entries.contains_key(&host) {
+            self.entries.retain(|_, (_, exp)| now < *exp);
+            if self.entries.len() >= 256 {
+                if let Some(oldest_key) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, (_, exp))| *exp)
+                    .map(|(k, _)| k.clone())
+                {
+                    self.entries.remove(&oldest_key);
+                }
+            }
+        }
+        self.entries.insert(host, (bytes, now + ttl));
+    }
+}
+
+pub type EchCache = Arc<Mutex<EchCacheInner>>;
+
+#[derive(Default)]
+struct AddrCacheInner {
+    entries: HashMap<String, (Vec<IpAddr>, Instant)>,
+    inflight: HashMap<String, Arc<Mutex<()>>>,
+}
+
+type AddrCache = Arc<Mutex<AddrCacheInner>>;
 
 pub fn decode_base64_ech(input: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(input.len() * 3 / 4);
@@ -140,9 +173,28 @@ pub async fn fetch_ech_config_list(
     if key.is_empty() || IpAddr::from_str(&key).is_ok() {
         return None;
     }
+    let flight_lock = {
+        let mut cache = ech_cache.lock().await;
+        if let Some((bytes, exp)) = cache.entries.get(&key) {
+            if Instant::now() < *exp {
+                return Some(bytes.clone());
+            }
+        }
+        if cache.inflight.len() >= 128 && !cache.inflight.contains_key(&key) {
+            cache.inflight.retain(|_, lk| Arc::strong_count(lk) > 1);
+        }
+        Arc::clone(
+            cache
+                .inflight
+                .entry(key.clone())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
+    };
+
+    let _flight_guard = flight_lock.lock().await;
     {
         let cache = ech_cache.lock().await;
-        if let Some((bytes, exp)) = cache.get(&key) {
+        if let Some((bytes, exp)) = cache.entries.get(&key) {
             if Instant::now() < *exp {
                 return Some(bytes.clone());
             }
@@ -168,13 +220,7 @@ pub async fn fetch_ech_config_list(
     let (decoded, ttl) = extract_ech_from_doh_json(&body)?;
     {
         let mut cache = ech_cache.lock().await;
-        if cache.len() >= 256 {
-            cache.clear();
-        }
-        cache.insert(
-            key,
-            (decoded.clone(), Instant::now() + Duration::from_secs(ttl)),
-        );
+        cache.insert_bounded(key, decoded.clone(), Duration::from_secs(ttl));
     }
     Some(decoded)
 }
@@ -203,7 +249,7 @@ impl DohResolver {
         Ok(Self {
             doh_url,
             client,
-            cache: Arc::new(Mutex::new(HashMap::new())),
+            cache: Arc::new(Mutex::new(AddrCacheInner::default())),
         })
     }
 
@@ -222,9 +268,28 @@ impl DohResolver {
                 IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
             ]);
         }
+        let flight_lock = {
+            let mut guard = self.cache.lock().await;
+            if let Some((ips, exp)) = guard.entries.get(&clean) {
+                if Instant::now() < *exp {
+                    return Ok(ips.clone());
+                }
+            }
+            if guard.inflight.len() >= 128 && !guard.inflight.contains_key(&clean) {
+                guard.inflight.retain(|_, lk| Arc::strong_count(lk) > 1);
+            }
+            Arc::clone(
+                guard
+                    .inflight
+                    .entry(clean.clone())
+                    .or_insert_with(|| Arc::new(Mutex::new(()))),
+            )
+        };
+
+        let _flight_guard = flight_lock.lock().await;
         {
             let guard = self.cache.lock().await;
-            if let Some((ips, exp)) = guard.get(&clean) {
+            if let Some((ips, exp)) = guard.entries.get(&clean) {
                 if Instant::now() < *exp {
                     return Ok(ips.clone());
                 }
@@ -263,13 +328,23 @@ impl DohResolver {
         }
         {
             let mut guard = self.cache.lock().await;
-            if guard.len() >= 512 {
-                guard.clear();
+            let now = Instant::now();
+            if guard.entries.len() >= 512 && !guard.entries.contains_key(&clean) {
+                guard.entries.retain(|_, (_, exp)| now < *exp);
+                if guard.entries.len() >= 512 {
+                    if let Some(oldest_key) = guard
+                        .entries
+                        .iter()
+                        .min_by_key(|(_, (_, exp))| *exp)
+                        .map(|(k, _)| k.clone())
+                    {
+                        guard.entries.remove(&oldest_key);
+                    }
+                }
             }
-            guard.insert(
-                clean,
-                (resolved_ips.clone(), Instant::now() + Duration::from_secs(ttl)),
-            );
+            guard
+                .entries
+                .insert(clean, (resolved_ips.clone(), now + Duration::from_secs(ttl)));
         }
         Ok(resolved_ips)
     }

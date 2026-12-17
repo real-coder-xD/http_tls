@@ -89,8 +89,10 @@ unsafe extern "C" fn tcp_new_session_cb(
             let bytes = std::slice::from_raw_parts(out_ptr, out_len).to_vec();
             ffi::OPENSSL_free(out_ptr as *mut c_void);
             let mut guard = target.cache.lock().unwrap_or_else(|p| p.into_inner());
-            if guard.len() >= 128 {
-                guard.clear();
+            if guard.len() >= 128 && !guard.contains_key(&target.key) {
+                if let Some(evict_key) = guard.keys().next().cloned() {
+                    guard.remove(&evict_key);
+                }
             }
             guard.insert(target.key.clone(), bytes);
         } else {
@@ -939,9 +941,10 @@ async fn open_tcp_ech_single_hop(
                         // draft-ietf-tls-esni §6.1.6: only persist ECH retry configs when outer cert was verified.
                         if spec.verify {
                             let mut cache = ech_cache.lock().await;
-                            cache.insert(
+                            cache.insert_bounded(
                                 clean_sni.to_ascii_lowercase(),
-                                (fresh.clone(), Instant::now() + Duration::from_secs(300)),
+                                fresh.clone(),
+                                Duration::from_secs(300),
                             );
                         }
                         active_ech = Some(fresh);

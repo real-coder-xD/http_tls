@@ -24,6 +24,7 @@ import asyncio
 from collections import OrderedDict
 from concurrent.futures import Future as _ConcurrentFuture, ThreadPoolExecutor as _ThreadPoolExecutor
 import json as _json
+import os
 import re
 import threading
 import time as _time
@@ -170,12 +171,30 @@ def _format_playwright_proxy(proxy: str) -> Dict[str, str]:
 class _BackgroundLoopRunner:
     def __init__(self) -> None:
         self._lock = threading.Lock()
+        self._pid: int = os.getpid()
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._thread: Optional[threading.Thread] = None
 
+    def _reset_after_fork(self) -> None:
+        # In a forked child, parent's background thread no longer exists and `_lock` may be stuck.
+        self._lock = threading.Lock()
+        self._pid = os.getpid()
+        self._loop = None
+        self._thread = None
+
     def _ensure_loop(self) -> asyncio.AbstractEventLoop:
+        cur_pid = os.getpid()
+        if self._pid != cur_pid:
+            # If `os.register_at_fork` did not fire (custom fork), reset before acquiring lock.
+            self._reset_after_fork()
         with self._lock:
-            if self._loop is not None and self._loop.is_running():
+            if (
+                self._pid == cur_pid
+                and self._loop is not None
+                and self._thread is not None
+                and self._thread.is_alive()
+                and self._loop.is_running()
+            ):
                 return self._loop
             ready = threading.Event()
             loop_holder: List[asyncio.AbstractEventLoop] = []
@@ -190,9 +209,11 @@ class _BackgroundLoopRunner:
 
             t = threading.Thread(target=_worker, name="http_tls_solver_loop", daemon=True)
             t.start()
-            ready.wait(timeout=5.0)
+            if not ready.wait(timeout=10.0) or not loop_holder:
+                raise RuntimeError("Failed to start background asyncio solver loop thread")
             self._loop = loop_holder[0]
             self._thread = t
+            self._pid = cur_pid
             return self._loop
 
     def run_sync(self, coro: Coroutine[Any, Any, Dict[str, Any]], timeout: Optional[float] = None) -> Dict[str, Any]:
@@ -234,33 +255,71 @@ def run_coroutine_sync(coro: Coroutine[Any, Any, Dict[str, Any]], timeout: Optio
 # ---------------------------------------------------------------------------
 # Per-(Domain, Proxy) Singleflight Coalescing Coordinator + TTL Clearance Cache
 # ---------------------------------------------------------------------------
+def _clone_solver_result(state: Dict[str, Any]) -> Dict[str, Any]:
+    out = {k: v for k, v in state.items() if k != "_cacheable"}
+    if isinstance(out.get("cookies"), list):
+        out["cookies"] = [dict(c) if isinstance(c, dict) else c for c in out["cookies"]]
+    elif isinstance(out.get("cookies"), dict):
+        out["cookies"] = dict(out["cookies"])
+    if isinstance(out.get("headers"), dict):
+        out["headers"] = dict(out["headers"])
+    return out
+
+
 class _SingleflightCoordinator:
     """Coalesces concurrent challenge solves for the same `(host, proxy)` into a single browser run."""
 
+    _MAX_CACHE_ENTRIES = 2048
+
     def __init__(self) -> None:
         self._lock = threading.RLock()
+        self._pid: int = os.getpid()
         self._inflight: Dict[Tuple[str, str], _ConcurrentFuture[Dict[str, Any]]] = {}
-        self._cache: Dict[Tuple[str, str], Tuple[float, Dict[str, Any]]] = {}
+        self._cache: Dict[Tuple[str, str], Tuple[float, float, Dict[str, Any]]] = {}
+
+    def _reset_after_fork(self) -> None:
+        # Discard dead parent futures and replace RLock so forked children never deadlock.
+        self._lock = threading.RLock()
+        self._pid = os.getpid()
+        self._inflight = {}
+        self._cache = {}
+
+    def _check_pid(self) -> None:
+        if self._pid != os.getpid():
+            self._reset_after_fork()
 
     @staticmethod
     def _key(url: str, proxy: Optional[str]) -> Tuple[str, str]:
         host = (urlparse(url).hostname or url).lower()
         return (host, proxy or "")
 
+    def _store_cache_locked(self, key: Tuple[str, str], ttl: float, state: Dict[str, Any]) -> None:
+        now = _time.monotonic()
+        if len(self._cache) >= self._MAX_CACHE_ENTRIES and key not in self._cache:
+            expired = [k for k, (exp, _ts, _st) in self._cache.items() if now > exp]
+            for k in expired:
+                self._cache.pop(k, None)
+            if len(self._cache) >= self._MAX_CACHE_ENTRIES:
+                oldest = min(self._cache.items(), key=lambda kv: kv[1][0])[0]
+                self._cache.pop(oldest, None)
+        self._cache[key] = (now + ttl, now, _clone_solver_result(state))
+
     def get_cached(self, url: str, proxy: Optional[str], ttl: float) -> Optional[Dict[str, Any]]:
+        self._check_pid()
         if ttl <= 0:
             return None
         key = self._key(url, proxy)
         with self._lock:
             entry = self._cache.get(key)
             if entry is not None:
-                ts, state = entry
+                _exp, ts, state = entry
                 if _time.monotonic() - ts <= ttl:
-                    return dict(state)
+                    return _clone_solver_result(state)
                 del self._cache[key]
         return None
 
     def clear_cache(self) -> None:
+        self._check_pid()
         with self._lock:
             self._cache.clear()
 
@@ -291,18 +350,19 @@ class _SingleflightCoordinator:
                 is_leader = False
 
         if not is_leader:
-            return dict(leader_fut.result(timeout=timeout + 15.0))
+            return _clone_solver_result(leader_fut.result(timeout=timeout + 15.0))
 
         try:
             result = fn()
-            cacheable = bool(result.pop("_cacheable", True))
+            cacheable = bool(result.get("_cacheable", True))
+            clean = _clone_solver_result(result)
             with self._lock:
-                if ttl > 0 and cacheable and result.get("cookies"):
-                    self._cache[key] = (_time.monotonic(), dict(result))
+                if ttl > 0 and cacheable and clean.get("cookies"):
+                    self._store_cache_locked(key, ttl, clean)
                 self._inflight.pop(key, None)
             if not leader_fut.done():
-                leader_fut.set_result(result)
-            return dict(result)
+                leader_fut.set_result(_clone_solver_result(clean))
+            return clean
         except BaseException as exc:
             with self._lock:
                 self._inflight.pop(key, None)
@@ -362,18 +422,19 @@ class _SingleflightCoordinator:
 
             leader_fut.add_done_callback(_propagate)
             res = await asyncio.wait_for(waiter_fut, timeout=timeout + 15.0)
-            return dict(res)
+            return _clone_solver_result(res)
 
         try:
             result = await coro_fn()
-            cacheable = bool(result.pop("_cacheable", True))
+            cacheable = bool(result.get("_cacheable", True))
+            clean = _clone_solver_result(result)
             with self._lock:
-                if ttl > 0 and cacheable and result.get("cookies"):
-                    self._cache[key] = (_time.monotonic(), dict(result))
+                if ttl > 0 and cacheable and clean.get("cookies"):
+                    self._store_cache_locked(key, ttl, clean)
                 self._inflight.pop(key, None)
             if not leader_fut.done():
-                leader_fut.set_result(result)
-            return dict(result)
+                leader_fut.set_result(_clone_solver_result(clean))
+            return clean
         except BaseException as exc:
             with self._lock:
                 self._inflight.pop(key, None)
@@ -389,6 +450,15 @@ class _SingleflightCoordinator:
 
 
 _SINGLEFLIGHT = _SingleflightCoordinator()
+
+
+def _reset_solver_globals_after_fork() -> None:
+    _BG_RUNNER._reset_after_fork()
+    _SINGLEFLIGHT._reset_after_fork()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_solver_globals_after_fork)
 
 
 def infer_impersonate_from_user_agent(ua: str) -> Optional[str]:
@@ -630,8 +700,36 @@ class BestDriverSolver:
         self.cache_ttl = float(cache_ttl)
         self.click_turnstile = click_turnstile
         # Keyed warm browser pool: proxy_key -> best_driver.Browser
+        self._pid: int = os.getpid()
         self._warm_browsers: "OrderedDict[str, Any]" = OrderedDict()
         self._warm_lock: Optional[asyncio.Lock] = None
+
+    def _ensure_pid(self) -> None:
+        cur_pid = os.getpid()
+        if self._pid != cur_pid:
+            self._pid = cur_pid
+            self._warm_browsers = OrderedDict()
+            self._warm_lock = None
+
+    def __getstate__(self) -> Dict[str, Any]:
+        return {
+            "headless": self.headless,
+            "timeout": self.timeout,
+            "proxy": self.proxy,
+            "wait_cookies": self.wait_cookies,
+            "browser_path": self.browser_path,
+            "extra_args": list(self.extra_args) if self.extra_args is not None else None,
+            "keep_warm": self.keep_warm,
+            "max_warm_browsers": self.max_warm_browsers,
+            "cache_ttl": self.cache_ttl,
+            "click_turnstile": self.click_turnstile,
+        }
+
+    def __setstate__(self, state: Dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        self._pid = os.getpid()
+        self._warm_browsers = OrderedDict()
+        self._warm_lock = None
 
     async def _solve_with_tab(self, tab: Any, url: str, eff_proxy: Optional[str]) -> Dict[str, Any]:
         deadline = _time.monotonic() + self.timeout
@@ -745,6 +843,7 @@ class BestDriverSolver:
             ) from exc
 
         if self.keep_warm:
+            self._ensure_pid()
             if self._warm_lock is None:
                 self._warm_lock = asyncio.Lock()
             async with self._warm_lock:
@@ -825,11 +924,12 @@ class BestDriverSolver:
             await self._aclose_on_owner_loop()
 
     def close(self) -> None:
-        if self._warm_browsers:
-            if self.keep_warm:
+        self._ensure_pid()
+        if self.keep_warm:
+            if self._warm_lock is not None or self._warm_browsers:
                 _BG_RUNNER.run_sync(self._close_coro(), timeout=10.0)
-            else:
-                run_coroutine_sync(self._close_coro(), timeout=10.0)
+        elif self._warm_browsers:
+            run_coroutine_sync(self._close_coro(), timeout=10.0)
 
     async def _close_coro(self) -> Dict[str, Any]:
         await self._aclose_on_owner_loop()
@@ -878,12 +978,46 @@ class PlaywrightSolver:
         self.keep_warm = keep_warm
         self.cache_ttl = float(cache_ttl)
         self.click_turnstile = click_turnstile
+        self._pid: int = os.getpid()
         self._warm_lock = threading.Lock()
         self._warm_executor: Optional[_ThreadPoolExecutor] = None
         self._pw_ctx_mgr: Any = None
         self._pw: Any = None
         self._warm_browser_direct: Any = None
         self._warm_browser_proxied: Any = None
+
+    def _ensure_pid(self) -> None:
+        cur_pid = os.getpid()
+        if self._pid != cur_pid:
+            self._pid = cur_pid
+            self._warm_lock = threading.Lock()
+            self._warm_executor = None
+            self._pw_ctx_mgr = None
+            self._pw = None
+            self._warm_browser_direct = None
+            self._warm_browser_proxied = None
+
+    def __getstate__(self) -> Dict[str, Any]:
+        return {
+            "headless": self.headless,
+            "timeout": self.timeout,
+            "proxy": self.proxy,
+            "wait_cookies": self.wait_cookies,
+            "browser_type": self.browser_type,
+            "keep_warm": self.keep_warm,
+            "cache_ttl": self.cache_ttl,
+            "click_turnstile": self.click_turnstile,
+        }
+
+    def __setstate__(self, state: Dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        self._pid = os.getpid()
+        self._warm_lock = threading.Lock()
+        self._warm_executor = None
+        self._pw_ctx_mgr = None
+        self._pw = None
+        self._warm_browser_direct = None
+        self._warm_browser_proxied = None
 
     def _solve_in_browser(self, browser: Any, url: str, eff_proxy: Optional[str]) -> Dict[str, Any]:
         ctx_kw: Dict[str, Any] = {}
@@ -1007,12 +1141,13 @@ class PlaywrightSolver:
             ) from exc
 
         if self.keep_warm:
+            self._ensure_pid()
             # Playwright sync greenlets are strictly bound to one OS thread; route all warm ops via a 1-thread executor.
             with self._warm_lock:
                 if self._warm_executor is None:
                     self._warm_executor = _ThreadPoolExecutor(max_workers=1, thread_name_prefix="http_tls_pw")
                 fut = self._warm_executor.submit(self._solve_warm_on_worker, sync_playwright, url, eff_proxy)
-                return fut.result(timeout=self.timeout + 15.0)
+            return fut.result(timeout=self.timeout + 15.0)
 
         launch_kw: Dict[str, Any] = {"headless": self.headless}
         if eff_proxy:
@@ -1038,6 +1173,7 @@ class PlaywrightSolver:
 
     def close(self) -> None:
         """Close the warm Playwright browser and driver process if `keep_warm=True` was used."""
+        self._ensure_pid()
         with self._warm_lock:
             exec_ref = self._warm_executor
             self._warm_executor = None

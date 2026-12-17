@@ -376,9 +376,10 @@ pub struct NativeDocument {
 
 #[cfg(feature = "python")]
 #[pyfunction]
-pub fn parse_html(html: &str) -> NativeDocument {
+pub fn parse_html(py: Python<'_>, html: &str) -> NativeDocument {
+    let doc = py.allow_threads(|| SendDoc(Document::from(html)));
     NativeDocument {
-        doc: Arc::new(Mutex::new(SendDoc(Document::from(html)))),
+        doc: Arc::new(Mutex::new(doc)),
     }
 }
 
@@ -386,8 +387,8 @@ pub fn parse_html(html: &str) -> NativeDocument {
 #[pymethods]
 impl NativeDocument {
     #[new]
-    pub fn new(html: &str) -> Self {
-        parse_html(html)
+    pub fn new(py: Python<'_>, html: &str) -> Self {
+        parse_html(py, html)
     }
 
     pub fn css<'py>(&self, py: Python<'py>, selector: &str) -> PyResult<Vec<Py<PyAny>>> {
@@ -785,13 +786,20 @@ impl NativeElement {
         }
     }
 
-    pub fn re(&self, pattern: &str) -> PyResult<Vec<String>> {
-        extract_re(&self.prop_text(), pattern)
+    pub fn re(&self, py: Python<'_>, pattern: &str) -> PyResult<Vec<String>> {
+        let text = self.prop_text();
+        extract_re(py, &text, pattern)
     }
 
     #[pyo3(signature = (pattern, default = None))]
-    pub fn re_first(&self, pattern: &str, default: Option<String>) -> PyResult<Option<String>> {
-        Ok(extract_re_first(&self.prop_text(), pattern)?.or(default))
+    pub fn re_first(
+        &self,
+        py: Python<'_>,
+        pattern: &str,
+        default: Option<String>,
+    ) -> PyResult<Option<String>> {
+        let text = self.prop_text();
+        Ok(extract_re_first(py, &text, pattern)?.or(default))
     }
 
     #[pyo3(signature = (left, right, default = None))]

@@ -16,6 +16,8 @@ import inspect
 import json as _json
 import os
 import random as _random
+import tempfile as _tempfile
+import threading as _threading
 import time as _time
 from typing import Any, AsyncIterator, Callable, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 from urllib.parse import urlencode, urljoin, urlparse, urlunparse
@@ -82,6 +84,34 @@ from http_tls.proxy import ProxyPool
 from http_tls.solvers import infer_impersonate_from_user_agent, run_coroutine_sync
 from http_tls.status_codes import codes
 from http_tls.structures import CaseInsensitiveDict
+
+
+def _atomic_write_json(path: Union[str, os.PathLike[str]], payload: Any) -> None:
+    """Atomically write JSON to `path` via temp file + `os.replace`, safe across threads and processes."""
+    target = os.fspath(path)
+    parent = os.path.dirname(os.path.abspath(target)) or "."
+    fd, tmp_path = _tempfile.mkstemp(prefix=".http_tls_", suffix=".tmp", dir=parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            _json.dump(payload, fh, indent=2)
+            fh.flush()
+        for attempt in range(8):
+            try:
+                os.replace(tmp_path, target)
+                tmp_path = ""
+                return
+            except PermissionError:
+                # Windows can transiently raise WinError 5/32 when two processes replace the exact same path simultaneously.
+                if attempt == 7:
+                    raise
+                _time.sleep(0.005 * (attempt + 1) + _random.uniform(0.0, 0.005))
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
 
 class Session:
     """HTTP Session: 100% drop-in for requests.Session, httpx.Client, and curl_cffi.requests.Session."""
@@ -203,6 +233,7 @@ class Session:
             and not ja3
             and not tls_options
         )
+        self._state_lock = _threading.RLock()
         self.alt_svc_cache: Dict[str, Dict[str, str]] = {}
         self._alt_svc_by_origin: Dict[Tuple[str, int], Dict[str, str]] = {}
         self._alt_svc_expiry: Dict[Tuple[str, int], Dict[str, float]] = {}
@@ -307,11 +338,13 @@ class Session:
     def _next_pool_proxy(self) -> Optional[str]:
         if self._proxy_pool_obj is not None:
             return self._proxy_pool_obj.next()
-        if not self.proxies_pool:
-            return None
-        p = self.proxies_pool[self._proxy_idx % len(self.proxies_pool)]
-        self._proxy_idx += 1
-        return p
+        with self._state_lock:
+            pool = self.proxies_pool
+            if not pool:
+                return None
+            p = pool[self._proxy_idx % len(pool)]
+            self._proxy_idx += 1
+            return p
 
     def _record_proxy_response(self, proxy_url: Optional[str], status_code: int, latency_ms: float) -> None:
         if self._proxy_pool_obj is None or not proxy_url:
@@ -354,30 +387,31 @@ class Session:
         port = parsed_u.port or 443
         origin_key = (host, port)
         is_clear, entries = resp._parse_alt_svc_entries()
-        if is_clear:
-            self._alt_svc_by_origin.pop(origin_key, None)
-            self._alt_svc_expiry.pop(origin_key, None)
-            if port == 443:
-                self.alt_svc_cache.pop(host, None)
-            return
-        now = _time.monotonic()
-        active_map: Dict[str, str] = {}
-        exp_map: Dict[str, float] = {}
-        for proto, (authority, ma) in entries.items():
-            if ma is not None and ma <= 0:
-                continue
-            active_map[proto] = authority
-            exp_map[proto] = now + (float(ma) if ma is not None else 86400.0)
-        if active_map:
-            self._alt_svc_by_origin[origin_key] = active_map
-            self._alt_svc_expiry[origin_key] = exp_map
-            if port == 443:
-                self.alt_svc_cache[host] = active_map
-        else:
-            self._alt_svc_by_origin.pop(origin_key, None)
-            self._alt_svc_expiry.pop(origin_key, None)
-            if port == 443:
-                self.alt_svc_cache.pop(host, None)
+        with self._state_lock:
+            if is_clear:
+                self._alt_svc_by_origin.pop(origin_key, None)
+                self._alt_svc_expiry.pop(origin_key, None)
+                if port == 443:
+                    self.alt_svc_cache.pop(host, None)
+                return
+            now = _time.monotonic()
+            active_map: Dict[str, str] = {}
+            exp_map: Dict[str, float] = {}
+            for proto, (authority, ma) in entries.items():
+                if ma is not None and ma <= 0:
+                    continue
+                active_map[proto] = authority
+                exp_map[proto] = now + (float(ma) if ma is not None else 86400.0)
+            if active_map:
+                self._alt_svc_by_origin[origin_key] = active_map
+                self._alt_svc_expiry[origin_key] = exp_map
+                if port == 443:
+                    self.alt_svc_cache[host] = dict(active_map)
+            else:
+                self._alt_svc_by_origin.pop(origin_key, None)
+                self._alt_svc_expiry.pop(origin_key, None)
+                if port == 443:
+                    self.alt_svc_cache.pop(host, None)
 
     def _lookup_alt_svc_h3(self, url: str) -> Tuple[bool, Optional[int]]:
         if not url.lower().startswith("https://"):
@@ -388,28 +422,31 @@ class Session:
             return False, None
         req_port = parsed_u.port or 443
         origin_key = (host, req_port)
-        alt = self._alt_svc_by_origin.get(origin_key)
-        if alt is None and req_port == 443:
-            alt = self.alt_svc_cache.get(host)
-        if not alt:
-            return False, None
-        exp_map = self._alt_svc_expiry.get(origin_key)
-        now = _time.monotonic()
-        authority: Optional[str] = None
-        for proto in ("h3", "h3-29"):
-            if proto in alt:
-                if exp_map is not None and proto in exp_map and now >= exp_map[proto]:
-                    alt.pop(proto, None)
-                    exp_map.pop(proto, None)
-                    continue
-                authority = alt[proto]
-                break
-        if not alt:
-            self._alt_svc_by_origin.pop(origin_key, None)
-            self._alt_svc_expiry.pop(origin_key, None)
-            if req_port == 443:
-                self.alt_svc_cache.pop(host, None)
-            return False, None
+        with self._state_lock:
+            alt = self._alt_svc_by_origin.get(origin_key)
+            if alt is None and req_port == 443:
+                alt = self.alt_svc_cache.get(host)
+            if not alt:
+                return False, None
+            exp_map = self._alt_svc_expiry.get(origin_key)
+            now = _time.monotonic()
+            authority: Optional[str] = None
+            for proto in ("h3", "h3-29"):
+                if proto in alt:
+                    if exp_map is not None and proto in exp_map and now >= exp_map[proto]:
+                        alt.pop(proto, None)
+                        exp_map.pop(proto, None)
+                        if req_port == 443 and host in self.alt_svc_cache:
+                            self.alt_svc_cache[host].pop(proto, None)
+                        continue
+                    authority = alt[proto]
+                    break
+            if not alt:
+                self._alt_svc_by_origin.pop(origin_key, None)
+                self._alt_svc_expiry.pop(origin_key, None)
+                if req_port == 443:
+                    self.alt_svc_cache.pop(host, None)
+                return False, None
         if not authority:
             return False, None
         # RFC 7838 authority format requires explicit `:port`: "[host]:port", "host:port", or ":port".
@@ -472,9 +509,11 @@ class Session:
 
     def set_impersonate(self, preset: Union[str, BrowserType]) -> None:
         """Hot-swap the active browser impersonation profile (TLS JA3/JA4, HTTP/2, and default Client Hints)."""
-        self.impersonate = str(preset)
-        if self._mode == "rust" and hasattr(self._session, "set_impersonate"):
-            self._session.set_impersonate(self.impersonate)
+        preset_str = str(preset)
+        with self._state_lock:
+            self.impersonate = preset_str
+            if self._mode == "rust" and hasattr(self._session, "set_impersonate"):
+                self._session.set_impersonate(preset_str)
 
     def load_storage_state(
         self,
@@ -494,18 +533,19 @@ class Session:
         )
         explicit_imp = data.get("impersonate")
         ua = data.get("user_agent") or data.get("userAgent")
-        if ua:
-            ua_str = str(ua)
-            self.headers["User-Agent"] = ua_str
-            if sync_impersonate:
-                target_imp = str(explicit_imp) if explicit_imp else infer_impersonate_from_user_agent(ua_str)
-                if target_imp:
-                    self.set_impersonate(target_imp)
-        elif explicit_imp and sync_impersonate:
-            self.set_impersonate(str(explicit_imp))
+        with self._state_lock:
+            if ua:
+                ua_str = str(ua)
+                self.headers["User-Agent"] = ua_str
+                if sync_impersonate:
+                    target_imp = str(explicit_imp) if explicit_imp else infer_impersonate_from_user_agent(ua_str)
+                    if target_imp:
+                        self.set_impersonate(target_imp)
+            elif explicit_imp and sync_impersonate:
+                self.set_impersonate(str(explicit_imp))
 
-        if isinstance(data.get("headers"), dict):
-            self.headers.update(data["headers"])
+            if isinstance(data.get("headers"), dict):
+                self.headers.update(data["headers"])
 
         raw_cookies = data.get("cookies", [])
         if isinstance(raw_cookies, dict):
@@ -533,56 +573,58 @@ class Session:
     def save_storage_state(self, path: Optional[str] = None) -> Dict[str, Any]:
         """Export current session cookies, User-Agent, and impersonate profile in Playwright `storage_state.json` format."""
         seen: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
-        if self._mode == "rust" and hasattr(self._session, "all_cookies"):
-            for name, val, dom, cpath, sec, ho in self._session.all_cookies():
-                d_clean = dom.lstrip(".")
-                p_clean = cpath or "/"
-                seen[(d_clean, p_clean, name)] = {
-                    "name": name,
-                    "value": val,
-                    "domain": d_clean,
-                    "path": p_clean,
-                    "expires": -1,
-                    "httpOnly": bool(ho),
-                    "secure": bool(sec),
-                    "sameSite": "Lax",
-                }
-        for (dom, cpath, name), rec in self.cookies._scoped.items():
-            if (dom, cpath, name) not in seen:
-                seen[(dom, cpath, name)] = {
-                    "name": name,
-                    "value": rec["value"],
-                    "domain": dom,
-                    "path": cpath,
-                    "expires": -1,
-                    "httpOnly": bool(rec.get("httpOnly", False)),
-                    "secure": bool(rec.get("secure", False)),
-                    "sameSite": "Lax",
-                }
-        existing_names = {k[2] for k in seen}
-        for name, val in self.cookies._unscoped.items():
-            if name not in existing_names:
-                seen[("", "/", name)] = {
-                    "name": name,
-                    "value": val,
-                    "domain": "",
-                    "path": "/",
-                    "expires": -1,
-                    "httpOnly": False,
-                    "secure": False,
-                    "sameSite": "Lax",
-                }
+        with self._state_lock:
+            impersonate_snap = self.impersonate
+            ua = self.headers.get("user-agent")
+        with self.cookies._lock:
+            if self._mode == "rust" and hasattr(self._session, "all_cookies"):
+                for name, val, dom, cpath, sec, ho in self._session.all_cookies():
+                    d_clean = dom.lstrip(".")
+                    p_clean = cpath or "/"
+                    seen[(d_clean, p_clean, name)] = {
+                        "name": name,
+                        "value": val,
+                        "domain": d_clean,
+                        "path": p_clean,
+                        "expires": -1,
+                        "httpOnly": bool(ho),
+                        "secure": bool(sec),
+                        "sameSite": "Lax",
+                    }
+            for (dom, cpath, name), rec in self.cookies._scoped.items():
+                if (dom, cpath, name) not in seen:
+                    seen[(dom, cpath, name)] = {
+                        "name": name,
+                        "value": rec["value"],
+                        "domain": dom,
+                        "path": cpath,
+                        "expires": -1,
+                        "httpOnly": bool(rec.get("httpOnly", False)),
+                        "secure": bool(rec.get("secure", False)),
+                        "sameSite": "Lax",
+                    }
+            existing_names = {k[2] for k in seen}
+            for name, val in self.cookies._unscoped.items():
+                if name not in existing_names:
+                    seen[("", "/", name)] = {
+                        "name": name,
+                        "value": val,
+                        "domain": "",
+                        "path": "/",
+                        "expires": -1,
+                        "httpOnly": False,
+                        "secure": False,
+                        "sameSite": "Lax",
+                    }
         state: Dict[str, Any] = {
             "cookies": list(seen.values()),
             "origins": [],
-            "impersonate": self.impersonate,
+            "impersonate": impersonate_snap,
         }
-        ua = self.headers.get("user-agent")
         if ua:
             state["user_agent"] = ua
         if path is not None:
-            with open(path, "w", encoding="utf-8") as fh:
-                _json.dump(state, fh, indent=2)
+            _atomic_write_json(path, state)
         return state
 
     def _record_har_entry(self, method: str, url: str, req_headers: Optional[Dict[str, str]], resp: Response) -> None:
@@ -621,54 +663,56 @@ class Session:
                 except UnicodeDecodeError:
                     content_obj["text"] = base64.b64encode(raw_body).decode("ascii")
                     content_obj["encoding"] = "base64"
-        self.har_entries.append(
-            {
-                "startedDateTime": now_iso,
-                "time": round(resp.elapsed * 1000.0, 3),
-                "serverIPAddress": server_ip,
-                "request": {
-                    "method": method.upper(),
-                    "url": url,
-                    "httpVersion": resp.http_version,
-                    "headers": [{"name": k, "value": v} for k, v in (req_headers or {}).items()],
-                    "cookies": [{"name": k, "value": v} for k, v in self.cookies.items()],
-                    "queryString": [],
-                    "headersSize": -1,
-                    "bodySize": 0,
-                },
-                "response": {
-                    "status": resp.status_code,
-                    "statusText": resp.reason,
-                    "httpVersion": resp.http_version,
-                    "headers": [{"name": k, "value": v} for k, v in resp.headers.items()],
-                    "cookies": [{"name": k, "value": v} for k, v in resp.cookies.items()],
-                    "content": content_obj,
-                    "redirectURL": resp.headers.get("location", ""),
-                    "headersSize": -1,
-                    "bodySize": len(raw_body or b""),
-                },
-                "cache": {},
-                "timings": {"send": 0, "wait": round(resp.elapsed * 1000.0, 3), "receive": 0},
-            }
-        )
+        entry = {
+            "startedDateTime": now_iso,
+            "time": round(resp.elapsed * 1000.0, 3),
+            "serverIPAddress": server_ip,
+            "request": {
+                "method": method.upper(),
+                "url": url,
+                "httpVersion": resp.http_version,
+                "headers": [{"name": k, "value": v} for k, v in (req_headers or {}).items()],
+                "cookies": [{"name": k, "value": v} for k, v in self.cookies.get_dict().items()],
+                "queryString": [],
+                "headersSize": -1,
+                "bodySize": 0,
+            },
+            "response": {
+                "status": resp.status_code,
+                "statusText": resp.reason,
+                "httpVersion": resp.http_version,
+                "headers": [{"name": k, "value": v} for k, v in resp.headers.items()],
+                "cookies": [{"name": k, "value": v} for k, v in resp.cookies.get_dict().items()],
+                "content": content_obj,
+                "redirectURL": resp.headers.get("location", ""),
+                "headersSize": -1,
+                "bodySize": len(raw_body or b""),
+            },
+            "cache": {},
+            "timings": {"send": 0, "wait": round(resp.elapsed * 1000.0, 3), "receive": 0},
+        }
+        with self._state_lock:
+            self.har_entries.append(entry)
 
     def export_har(self, path: Optional[str] = None) -> Dict[str, Any]:
         """Export recorded requests/responses as a standard HAR 1.2 dictionary (and write to `path` if given)."""
+        with self._state_lock:
+            entries_snap = list(self.har_entries)
         har = {
             "log": {
                 "version": "1.2",
                 "creator": {"name": "http_tls", "version": __version__},
-                "entries": list(self.har_entries),
+                "entries": entries_snap,
             }
         }
         if path is not None:
-            with open(path, "w", encoding="utf-8") as fh:
-                _json.dump(har, fh, indent=2)
+            _atomic_write_json(path, har)
         return har
 
     def clear_har(self) -> None:
         """Clear recorded HAR entries."""
-        self.har_entries.clear()
+        with self._state_lock:
+            self.har_entries.clear()
 
     @staticmethod
     def _append_query_before_fragment(url: str, qs: str) -> str:
@@ -695,10 +739,10 @@ class Session:
         host = (parsed.hostname or "").lower()
         path = parsed.path or "/"
         is_https = parsed.scheme.lower() == "https"
-        out: Dict[str, str] = {}
-        out.update(self.cookies._unscoped)
-        if host:
-            out.update(self.cookies.get_dict(domain=host, path=path, is_https=is_https))
+        with self.cookies._lock:
+            out: Dict[str, str] = dict(self.cookies._unscoped)
+            if host:
+                out.update(self.cookies.get_dict(domain=host, path=path, is_https=is_https))
         if extra:
             out.update(extra)
         return out or None
@@ -761,10 +805,12 @@ class Session:
         params: Any,
     ) -> str:
         retry_url = resp_url or full_url
+        with self._state_lock:
+            params_snap = dict(self.params) if self.params else {}
         # If the server/transport returned the bare URL without query params we intended to send,
         # bake merged params into retry_url once so DigestAuth signs the exact wire URI.
-        if retry_url == full_url and (self.params or params):
-            filtered = self._merge_params_pairs(self.params, params, include_session=True)
+        if retry_url == full_url and (params_snap or params):
+            filtered = self._merge_params_pairs(params_snap, params, include_session=True)
             if filtered:
                 retry_url = self._append_query_before_fragment(retry_url, urlencode(filtered, doseq=True))
         return retry_url
@@ -801,7 +847,9 @@ class Session:
                 return bool(state.get("cookies") or state.get("headers") or state.get("user_agent"))
 
         if self.flare_solverr_url:
-            eff_proxy = resp.proxy or _extract_proxy(None, self.proxies, url=target_url)
+            with self._state_lock:
+                proxies_snap = dict(self.proxies) if self.proxies else None
+            eff_proxy = resp.proxy or _extract_proxy(None, proxies_snap, url=target_url)
             fs_payload: Dict[str, Any] = {"cmd": "request.get", "url": target_url, "maxTimeout": 60000}
             if eff_proxy:
                 fs_payload["proxy"] = {"url": eff_proxy}
@@ -865,11 +913,13 @@ class Session:
             full_url = self._resolve_url(raw_url)
             item_hdrs = dict(spec.get("headers") or {})
             item_params = spec.get("params")
+            with self._state_lock:
+                hdr_snap = self.headers.copy()
             _apply_fetch_headers(
                 item_hdrs,
                 spec.get("fetch_mode") if spec.get("fetch_mode") is not None else self.fetch_mode,
                 self._last_url if self.auto_referer else None,
-                existing_headers=self.headers,
+                existing_headers=hdr_snap,
             )
             if self.event_hooks.get("request"):
                 ctx: Dict[str, Any] = {"method": method, "url": full_url, "headers": item_hdrs, "params": item_params}
@@ -951,7 +1001,10 @@ class Session:
         ech_config_list: Optional[bytes] = None,
         include_session_params: bool = True,
     ) -> Dict[str, Any]:
-        merged_hdrs = CaseInsensitiveDict(self.headers)
+        with self._state_lock:
+            merged_hdrs = self.headers.copy()
+            session_params_snap = dict(self.params) if (include_session_params and self.params) else {}
+            session_proxies_snap = dict(self.proxies) if self.proxies else None
         if headers:
             merged_hdrs.update(headers)
         if auth_obj is not None and not isinstance(auth_obj, DigestAuth):
@@ -959,8 +1012,8 @@ class Session:
         req_headers = dict(merged_hdrs.items())
 
         merged_params: Optional[Dict[str, str]] = None
-        if (include_session_params and self.params) or params:
-            filtered = self._merge_params_pairs(self.params, params, include_session=include_session_params)
+        if session_params_snap or params:
+            filtered = self._merge_params_pairs(session_params_snap, params, include_session=include_session_params)
             seen_keys: set[str] = set()
             has_multi = False
             for k, v in filtered:
@@ -975,7 +1028,7 @@ class Session:
 
         req_cookies = self.cookies.unscoped_for_url(url, cookies)
 
-        actual_proxy = _extract_proxy(proxy, proxies, url=url) or _extract_proxy(None, self.proxies, url=url)
+        actual_proxy = _extract_proxy(proxy, proxies, url=url) or _extract_proxy(None, session_proxies_snap, url=url)
         if timeout is None:
             actual_timeout = self.timeout
         else:
@@ -1047,12 +1100,12 @@ class Session:
         )
 
     def _wrap_native(self, native: Any, stream: bool, is_async: bool = False) -> Response:
-        jar_entries = (
-            self._session.all_cookies()
+        jar_entries_fn = (
+            self._session.all_cookies
             if (self._mode == "rust" and hasattr(self._session, "all_cookies"))
             else None
         )
-        self.cookies._sync_from_response(native.cookies, jar_entries)
+        self.cookies._sync_from_response(native.cookies, jar_entries_fn)
         hist = _build_history_responses(getattr(native, "history", ()))
         peer_cert = getattr(native, "peer_certificate", None)
         common = dict(
@@ -1095,7 +1148,7 @@ class Session:
         return base * (0.8 + 0.4 * _random.random())
 
     def _run_sync_hooks(self, kind: str, payload: Any) -> None:
-        for hook in self.event_hooks.get(kind, ()):
+        for hook in tuple(self.event_hooks.get(kind, ())):
             hook(payload)
 
     def request(
@@ -1130,11 +1183,14 @@ class Session:
         full_url = self._resolve_url(url)
         auth_obj = _coerce_auth(auth if auth is not None else self.auth)
         req_headers = dict(headers) if headers else {}
+        with self._state_lock:
+            hdr_snap = self.headers.copy()
+            params_snap = dict(self.params) if self.params else {}
         _apply_fetch_headers(
             req_headers,
             fetch_mode if fetch_mode is not None else self.fetch_mode,
             self._last_url if self.auto_referer else None,
-            existing_headers=self.headers,
+            existing_headers=hdr_snap,
         )
 
         # Request hooks receive a mutable context dict
@@ -1149,7 +1205,7 @@ class Session:
         resp: Optional[Response] = None
         if self.transport is not None:
             max_attempts = 1 if stream else (1 + self.retries)
-            mock_params_pairs = self._merge_params_pairs(self.params, params, include_session=True)
+            mock_params_pairs = self._merge_params_pairs(params_snap, params, include_session=True)
             mock_params: Any = (
                 dict(mock_params_pairs)
                 if (
@@ -1160,7 +1216,8 @@ class Session:
                 else (mock_params_pairs or None)
             )
             for attempt in range(max_attempts):
-                merged_cid = CaseInsensitiveDict(self.headers)
+                with self._state_lock:
+                    merged_cid = self.headers.copy()
                 merged_cid.update(req_headers)
                 if auth_obj is not None and not isinstance(auth_obj, DigestAuth):
                     auth_obj.apply(merged_cid)  # type: ignore[arg-type]
@@ -1247,10 +1304,12 @@ class Session:
                     call = self._session.request_stream if stream else self._session.request
                     resp = self._wrap_native(call(**args), stream=stream, is_async=False)
 
+                with self._state_lock:
+                    proxies_snap = dict(self.proxies) if self.proxies else None
                 resp.proxy = (
                     attempt_proxy
                     or _extract_proxy(None, proxies, url=full_url)
-                    or _extract_proxy(None, self.proxies, url=full_url)
+                    or _extract_proxy(None, proxies_snap, url=full_url)
                 )
                 self._record_proxy_response(attempt_proxy, resp.status_code, (_time.perf_counter() - attempt_t0) * 1000.0)
 
@@ -1280,10 +1339,12 @@ class Session:
                             )
                             call = self._session.request_stream if stream else self._session.request
                             resp = self._wrap_native(call(**args), stream=stream, is_async=False)
+                        with self._state_lock:
+                            proxies_snap = dict(self.proxies) if self.proxies else None
                         resp.proxy = (
                             attempt_proxy
                             or _extract_proxy(None, proxies, url=retry_url)
-                            or _extract_proxy(None, self.proxies, url=retry_url)
+                            or _extract_proxy(None, proxies_snap, url=retry_url)
                         )
 
                 if attempt + 1 < max_attempts and self._should_retry_resp(resp):
@@ -1345,7 +1406,10 @@ class Session:
         verify, proxies, proxy, allow_redirects, auth_obj, stream, extra,
         include_session_params: bool = True,
     ) -> Response:
-        merged_hdrs = CaseInsensitiveDict(self.headers)
+        with self._state_lock:
+            merged_hdrs = self.headers.copy()
+            session_params_snap = dict(self.params) if (include_session_params and self.params) else {}
+            session_proxies_snap = dict(self.proxies) if self.proxies else None
         if headers:
             merged_hdrs.update(headers)
         if auth_obj is not None and not isinstance(auth_obj, DigestAuth):
@@ -1353,8 +1417,8 @@ class Session:
         req_headers = dict(merged_hdrs.items())
 
         merged_params: Optional[Dict[str, str]] = None
-        if (include_session_params and self.params) or params:
-            filtered = self._merge_params_pairs(self.params, params, include_session=include_session_params)
+        if session_params_snap or params:
+            filtered = self._merge_params_pairs(session_params_snap, params, include_session=include_session_params)
             seen_keys: set[str] = set()
             has_multi = False
             for k, v in filtered:
@@ -1367,7 +1431,7 @@ class Session:
             elif filtered:
                 merged_params = {k: str(v) for k, v in filtered}
         req_cookies = self._cookies_for_mock_url(url, cookies) or {}
-        actual_proxy = _extract_proxy(proxy, proxies, url=url) or _extract_proxy(None, self.proxies, url=url)
+        actual_proxy = _extract_proxy(proxy, proxies, url=url) or _extract_proxy(None, session_proxies_snap, url=url)
         actual_timeout = self.timeout if timeout is None else _unpack_timeout(timeout)[0]
         extra = dict(extra)
         if self.cert is not None:
@@ -1425,14 +1489,16 @@ class Session:
         if self._mode != "rust":
             raise RuntimeError("ws_connect requires the native Rust BoringSSL engine")
         full_url = self._resolve_url(url)
-        req_headers = dict(self.headers.items())
+        with self._state_lock:
+            req_headers = dict(self.headers.items())
+            session_proxies_snap = dict(self.proxies) if self.proxies else None
         if headers:
             req_headers.update(headers)
 
         def _connect() -> Any:
             actual_proxy = (
                 _extract_proxy(proxy, proxies, url=full_url)
-                or _extract_proxy(None, self.proxies, url=full_url)
+                or _extract_proxy(None, session_proxies_snap, url=full_url)
                 or self._next_pool_proxy()
             )
             try:
@@ -1684,7 +1750,9 @@ class AsyncSession:
                 return bool(state.get("cookies") or state.get("headers") or state.get("user_agent"))
 
         if s.flare_solverr_url:
-            eff_proxy = resp.proxy or _extract_proxy(None, s.proxies, url=target_url)
+            with s._state_lock:
+                proxies_snap = dict(s.proxies) if s.proxies else None
+            eff_proxy = resp.proxy or _extract_proxy(None, proxies_snap, url=target_url)
             fs_payload: Dict[str, Any] = {"cmd": "request.get", "url": target_url, "maxTimeout": 60000}
             if eff_proxy:
                 fs_payload["proxy"] = {"url": eff_proxy}
@@ -1719,7 +1787,7 @@ class AsyncSession:
         self._sync_session.clear_har()
 
     async def _run_async_hooks(self, kind: str, payload: Any) -> None:
-        for hook in self._sync_session.event_hooks.get(kind, ()):
+        for hook in tuple(self._sync_session.event_hooks.get(kind, ())):
             res = hook(payload)
             if inspect.isawaitable(res):
                 await res
@@ -1758,11 +1826,14 @@ class AsyncSession:
         full_url = s._resolve_url(url)
         auth_obj = _coerce_auth(auth if auth is not None else s.auth)
         req_headers = dict(headers) if headers else {}
+        with s._state_lock:
+            hdr_snap = s.headers.copy()
+            params_snap = dict(s.params) if s.params else {}
         _apply_fetch_headers(
             req_headers,
             fetch_mode if fetch_mode is not None else s.fetch_mode,
             s._last_url if s.auto_referer else None,
-            existing_headers=s.headers,
+            existing_headers=hdr_snap,
         )
 
         if s.event_hooks.get("request"):
@@ -1775,7 +1846,7 @@ class AsyncSession:
         resp: Optional[Response] = None
         if s.transport is not None:
             max_attempts = 1 if stream else (1 + s.retries)
-            mock_params_pairs = s._merge_params_pairs(s.params, params, include_session=True)
+            mock_params_pairs = s._merge_params_pairs(params_snap, params, include_session=True)
             mock_params: Any = (
                 dict(mock_params_pairs)
                 if (
@@ -1786,7 +1857,8 @@ class AsyncSession:
                 else (mock_params_pairs or None)
             )
             for attempt in range(max_attempts):
-                merged_cid = CaseInsensitiveDict(s.headers)
+                with s._state_lock:
+                    merged_cid = s.headers.copy()
                 merged_cid.update(req_headers)
                 if auth_obj is not None and not isinstance(auth_obj, DigestAuth):
                     auth_obj.apply(merged_cid)  # type: ignore[arg-type]
@@ -1872,10 +1944,12 @@ class AsyncSession:
                     )
                     call = s._session.async_request_stream if stream else s._session.async_request
                     resp = s._wrap_native(await call(**args), stream=stream, is_async=True)
+                with s._state_lock:
+                    proxies_snap = dict(s.proxies) if s.proxies else None
                 resp.proxy = (
                     attempt_proxy
                     or _extract_proxy(None, proxies, url=full_url)
-                    or _extract_proxy(None, s.proxies, url=full_url)
+                    or _extract_proxy(None, proxies_snap, url=full_url)
                 )
                 s._record_proxy_response(attempt_proxy, resp.status_code, (_time.perf_counter() - attempt_t0) * 1000.0)
 
@@ -1904,10 +1978,12 @@ class AsyncSession:
                             )
                             call = s._session.async_request_stream if stream else s._session.async_request
                             resp = s._wrap_native(await call(**args), stream=stream, is_async=True)
+                        with s._state_lock:
+                            proxies_snap = dict(s.proxies) if s.proxies else None
                         resp.proxy = (
                             attempt_proxy
                             or _extract_proxy(None, proxies, url=retry_url)
-                            or _extract_proxy(None, s.proxies, url=retry_url)
+                            or _extract_proxy(None, proxies_snap, url=retry_url)
                         )
 
                 if attempt + 1 < max_attempts and s._should_retry_resp(resp):
@@ -1977,14 +2053,16 @@ class AsyncSession:
         if s._mode != "rust":
             raise RuntimeError("ws_connect requires the native Rust BoringSSL engine")
         full_url = s._resolve_url(url)
-        req_headers = dict(s.headers.items())
+        with s._state_lock:
+            req_headers = dict(s.headers.items())
+            session_proxies_snap = dict(s.proxies) if s.proxies else None
         if headers:
             req_headers.update(headers)
 
         async def _connect() -> Any:
             actual_proxy = (
                 _extract_proxy(proxy, proxies, url=full_url)
-                or _extract_proxy(None, s.proxies, url=full_url)
+                or _extract_proxy(None, session_proxies_snap, url=full_url)
                 or s._next_pool_proxy()
             )
             try:

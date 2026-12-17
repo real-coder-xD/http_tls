@@ -23,6 +23,7 @@ use std::net::IpAddr;
 use std::os::raw::{c_char, c_int, c_long, c_uint, c_void};
 use std::ptr::{self, NonNull};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 // RFC 9001 Section 5.2 Initial Salt (QUIC v1) & Retry Integrity Key/Nonce (QUIC v1)
@@ -48,7 +49,37 @@ const SSL_SESS_CACHE_CLIENT: c_int = 0x0001;
 
 pub type TicketCache = Arc<Mutex<HashMap<String, Vec<u8>>>>;
 
-static KEYLOG_LOCK: Mutex<()> = Mutex::new(());
+struct PidKeylogLock {
+    pid: u32,
+    lock: Mutex<()>,
+}
+
+fn keylog_lock() -> &'static Mutex<()> {
+    static SLOT: AtomicPtr<PidKeylogLock> = AtomicPtr::new(ptr::null_mut());
+    let pid = std::process::id();
+    loop {
+        let cur = SLOT.load(Ordering::Acquire);
+        if !cur.is_null() {
+            let holder = unsafe { &*cur };
+            if holder.pid == pid {
+                return &holder.lock;
+            }
+        }
+        let fresh = Box::into_raw(Box::new(PidKeylogLock {
+            pid,
+            lock: Mutex::new(()),
+        }));
+        match SLOT.compare_exchange(cur, fresh, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => {
+                // Intentionally leak a stale parent holder after Unix fork() instead of dropping a dead mutex.
+                return unsafe { &(*fresh).lock };
+            }
+            Err(_) => unsafe {
+                drop(Box::from_raw(fresh));
+            },
+        }
+    }
+}
 
 fn ex_data_idx() -> c_int {
     static IDX: OnceLock<c_int> = OnceLock::new();
@@ -277,10 +308,13 @@ pub(crate) unsafe extern "C" fn keylog_cb(ssl: *const ffi::SSL, line: *const c_c
     } else {
         return;
     };
-    let line_str = CStr::from_ptr(line).to_string_lossy();
-    let _guard = KEYLOG_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let line_bytes = CStr::from_ptr(line).to_bytes();
+    let mut buf = Vec::with_capacity(line_bytes.len() + 1);
+    buf.extend_from_slice(line_bytes);
+    buf.push(b'\n');
+    let _guard = keylog_lock().lock().unwrap_or_else(|p| p.into_inner());
     if let Ok(mut fh) = OpenOptions::new().create(true).append(true).open(&target_path) {
-        let _ = writeln!(fh, "{line_str}");
+        let _ = fh.write_all(&buf);
     }
 }
 
@@ -654,8 +688,10 @@ unsafe extern "C" fn quic_new_session_cb(
             let bytes = std::slice::from_raw_parts(out_ptr, out_len).to_vec();
             ffi::OPENSSL_free(out_ptr as *mut c_void);
             let mut guard = st.ticket_cache.lock().unwrap_or_else(|p| p.into_inner());
-            if guard.len() >= 128 {
-                guard.clear();
+            if guard.len() >= 128 && !guard.contains_key(&st.ticket_key) {
+                if let Some(evict_key) = guard.keys().next().cloned() {
+                    guard.remove(&evict_key);
+                }
             }
             guard.insert(st.ticket_key.clone(), bytes);
         } else {

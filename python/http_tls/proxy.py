@@ -47,6 +47,11 @@ class ProxyPool:
         ban_status_codes: Iterable[int] = (403, 407, 429, 502, 503, 504),
         ewma_alpha: float = 0.3,
     ) -> None:
+        self._lock = threading.RLock()
+        self._entries: List[_ProxyEntry] = []
+        self._index: Dict[str, _ProxyEntry] = {}
+        self._rr_idx: int = 0
+        self.strategy = strategy
         if strategy not in self.VALID_STRATEGIES:
             raise ValueError(
                 f"Invalid ProxyPool strategy '{strategy}'; expected one of {self.VALID_STRATEGIES}"
@@ -60,7 +65,6 @@ class ProxyPool:
         if not (0.0 < ewma_alpha <= 1.0):
             raise ValueError("ewma_alpha must be in (0.0, 1.0]")
 
-        self.strategy = strategy
         self.max_failures = int(max_failures)
         self.cooldown = float(cooldown)
         self.max_cooldown = float(max(max_cooldown, cooldown))
@@ -68,12 +72,48 @@ class ProxyPool:
         self.ban_status_codes = frozenset(int(c) for c in ban_status_codes)
         self.ewma_alpha = float(ewma_alpha)
 
-        self._lock = threading.RLock()
-        self._entries: List[_ProxyEntry] = []
-        self._index: Dict[str, _ProxyEntry] = {}
-        self._rr_idx: int = 0
         for url in proxies:
             self.add(url)
+
+    def __getstate__(self) -> Dict[str, Any]:
+        with self._lock:
+            return {
+                "strategy": self.strategy,
+                "max_failures": self.max_failures,
+                "cooldown": self.cooldown,
+                "max_cooldown": self.max_cooldown,
+                "backoff_factor": self.backoff_factor,
+                "ban_status_codes": self.ban_status_codes,
+                "ewma_alpha": self.ewma_alpha,
+                "_entries": [
+                    _ProxyEntry(
+                        url=e.url,
+                        successes=e.successes,
+                        failures=e.failures,
+                        consecutive_failures=e.consecutive_failures,
+                        trips=e.trips,
+                        cooldown_until=0.0,
+                        ewma_latency_ms=e.ewma_latency_ms,
+                        last_error=e.last_error,
+                        last_used=0.0,
+                    )
+                    for e in self._entries
+                ],
+                "_rr_idx": self._rr_idx,
+            }
+
+    def __setstate__(self, state: Dict[str, Any]) -> None:
+        self.strategy = state["strategy"]
+        self.max_failures = state["max_failures"]
+        self.cooldown = state["cooldown"]
+        self.max_cooldown = state["max_cooldown"]
+        self.backoff_factor = state["backoff_factor"]
+        self.ban_status_codes = state["ban_status_codes"]
+        self.ewma_alpha = state["ewma_alpha"]
+        self._lock = threading.RLock()
+        self._entries = list(state.get("_entries", []))
+        self._index = {e.url: e for e in self._entries}
+        self._rr_idx = int(state.get("_rr_idx", 0))
 
     def add(self, proxy: str) -> None:
         """Add a proxy URL to the pool (idempotent)."""
@@ -89,17 +129,19 @@ class ProxyPool:
 
     def remove(self, proxy: str) -> bool:
         """Remove a proxy URL from the pool. Returns True if it existed."""
+        clean = proxy.strip()
         with self._lock:
-            entry = self._index.pop(proxy, None)
+            entry = self._index.pop(clean, None)
             if entry is None:
                 return False
-            self._entries = [e for e in self._entries if e.url != proxy]
+            self._entries = [e for e in self._entries if e.url != clean]
             return True
 
     def reset(self, proxy: Optional[str] = None) -> None:
         """Reset circuit-breaker state and cooldown for one proxy (or all proxies when None)."""
+        clean = proxy.strip() if proxy is not None else None
         with self._lock:
-            targets = [self._index[proxy]] if (proxy is not None and proxy in self._index) else self._entries
+            targets = [self._index[clean]] if (clean is not None and clean in self._index) else self._entries
             for e in targets:
                 e.consecutive_failures = 0
                 e.trips = 0
@@ -154,8 +196,9 @@ class ProxyPool:
         """Record a successful request on `proxy`, closing any half-open circuit and updating EWMA latency."""
         if not proxy:
             return
+        clean = proxy.strip()
         with self._lock:
-            entry = self._index.get(proxy)
+            entry = self._index.get(clean)
             if entry is None:
                 return
             entry.successes += 1
@@ -174,8 +217,9 @@ class ProxyPool:
         """Record a failure on `proxy`. Returns True if this failure tripped the circuit breaker."""
         if not proxy:
             return False
+        clean = proxy.strip()
         with self._lock:
-            entry = self._index.get(proxy)
+            entry = self._index.get(clean)
             if entry is None:
                 return False
             entry.failures += 1

@@ -13,12 +13,12 @@ mod tcp_ech;
 #[cfg(feature = "python")]
 mod ws;
 
-use doh::{DohResolver, EchCache, DEFAULT_DOH_URL};
+use doh::{DohResolver, EchCache, EchCacheInner, DEFAULT_DOH_URL};
 pub(crate) use error::{CoreError, CoreResult};
 pub(crate) use h3_transport::H3StreamDecoder;
 use h3_transport::{
     clear_h3_pool_sync, decompress_h3_body, execute_h3_request, execute_h3_stream, H3Pool,
-    H3RequestSpec,
+    H3PoolState, H3RequestSpec,
 };
 use options::{build_orig_headers, QuicOptions, RawHttp2Config};
 #[cfg(feature = "python")]
@@ -43,6 +43,9 @@ use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::str::FromStr;
+#[cfg(feature = "python")]
+use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use wreq::cookie::Jar;
@@ -62,22 +65,128 @@ pub(crate) type HistoryTuple = (u16, String, String, HashMap<String, String>);
 pub(crate) type CookieTuple = (String, String, String, String, bool, bool);
 
 // ---------------------------------------------------------------------------
-// Shared Tokio runtime (pyo3-async-runtimes under Python, OnceLock under C-ABI).
+// Fork-safe Shared Tokio runtime (pyo3-async-runtimes under Python, PID-aware
+// AtomicPtr fallback after Unix `fork()` and under standalone C-ABI).
 // ---------------------------------------------------------------------------
+struct PidRuntime {
+    pid: u32,
+    rt: tokio::runtime::Runtime,
+}
+
+fn fork_safe_runtime() -> &'static tokio::runtime::Runtime {
+    static RT_PTR: AtomicPtr<PidRuntime> = AtomicPtr::new(std::ptr::null_mut());
+    let cur_pid = std::process::id();
+    loop {
+        let cur = RT_PTR.load(Ordering::Acquire);
+        if !cur.is_null() {
+            // SAFETY: `PidRuntime` instances installed in `RT_PTR` are leaked for process lifetime.
+            let pr = unsafe { &*cur };
+            if pr.pid == cur_pid {
+                return &pr.rt;
+            }
+        }
+        let built = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("http_tls: failed to initialize Tokio runtime");
+        let fresh = Box::into_raw(Box::new(PidRuntime {
+            pid: cur_pid,
+            rt: built,
+        }));
+        match RT_PTR.compare_exchange(cur, fresh, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => {
+                // Never drop `cur` in a forked child: parent worker threads no longer exist.
+                return unsafe { &(*fresh).rt };
+            }
+            Err(_) => unsafe {
+                drop(Box::from_raw(fresh));
+            },
+        }
+    }
+}
+
+#[cfg(feature = "python")]
+static PY_RT_INIT_PID: AtomicU32 = AtomicU32::new(0);
+
+#[cfg(feature = "python")]
+pub(crate) fn is_forked_python_child() -> bool {
+    let cur_pid = std::process::id();
+    let init_pid = PY_RT_INIT_PID.load(Ordering::Acquire);
+    if init_pid == cur_pid {
+        return false;
+    }
+    if init_pid == 0 {
+        return match PY_RT_INIT_PID.compare_exchange(0, cur_pid, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => false,
+            Err(actual) => actual != cur_pid,
+        };
+    }
+    true
+}
+
 #[cfg(feature = "python")]
 pub(crate) fn runtime() -> &'static tokio::runtime::Runtime {
-    pyo3_async_runtimes::tokio::get_runtime()
+    if is_forked_python_child() {
+        fork_safe_runtime()
+    } else {
+        pyo3_async_runtimes::tokio::get_runtime()
+    }
 }
 
 #[cfg(not(feature = "python"))]
 pub(crate) fn runtime() -> &'static tokio::runtime::Runtime {
-    static RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
-    RT.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .expect("http_tls: failed to initialize Tokio runtime")
-    })
+    fork_safe_runtime()
+}
+
+#[cfg(feature = "python")]
+pub(crate) fn future_into_py_compat<'py, F, T>(
+    py: Python<'py>,
+    fut: F,
+) -> PyResult<Bound<'py, PyAny>>
+where
+    F: std::future::Future<Output = PyResult<T>> + Send + 'static,
+    T: for<'a> IntoPyObject<'a> + Send + 'static,
+{
+    if !is_forked_python_child() {
+        return pyo3_async_runtimes::tokio::future_into_py(py, fut);
+    }
+    let asyncio = py.import("asyncio")?;
+    let py_loop = asyncio.call_method0("get_running_loop")?;
+    let py_fut = py_loop.call_method0("create_future")?;
+    let setter = py.eval(
+        c"lambda f, ok, val: None if f.done() else (f.set_result(val) if ok else f.set_exception(val))",
+        None,
+        None,
+    )?;
+    let py_loop_owned: Py<PyAny> = py_loop.unbind();
+    let py_fut_owned: Py<PyAny> = py_fut.clone().unbind();
+    let setter_owned: Py<PyAny> = setter.unbind();
+
+    fork_safe_runtime().spawn(async move {
+        let outcome = fut.await;
+        Python::with_gil(|py| {
+            use pyo3::IntoPyObjectExt;
+            let loop_b = py_loop_owned.bind(py);
+            let fut_b = py_fut_owned.bind(py);
+            let set_b = setter_owned.bind(py);
+            match outcome {
+                Ok(val) => match val.into_bound_py_any(py) {
+                    Ok(obj) => {
+                        let _ = loop_b.call_method1("call_soon_threadsafe", (set_b, fut_b, true, obj));
+                    }
+                    Err(py_err) => {
+                        let err_val = py_err.value(py);
+                        let _ = loop_b.call_method1("call_soon_threadsafe", (set_b, fut_b, false, err_val));
+                    }
+                },
+                Err(py_err) => {
+                    let err_val = py_err.value(py);
+                    let _ = loop_b.call_method1("call_soon_threadsafe", (set_b, fut_b, false, err_val));
+                }
+            }
+        });
+    });
+    Ok(py_fut)
 }
 
 pub(crate) fn safe_duration(secs: f64, min_secs: f64, max_secs: f64) -> Duration {
@@ -504,6 +613,50 @@ pub struct NativeStream {
     pub ech_accepted: bool,
     pub tls_resumed: bool,
     pub(crate) inner: Arc<tokio::sync::Mutex<Option<BodyStream>>>,
+    pub(crate) cancel: Arc<tokio::sync::Notify>,
+    pub(crate) cancelled: Arc<AtomicBool>,
+}
+
+#[cfg(any(feature = "python", test))]
+async fn read_next_stream_chunk(
+    inner: Arc<tokio::sync::Mutex<Option<BodyStream>>>,
+    cancel: Arc<tokio::sync::Notify>,
+    cancelled: Arc<AtomicBool>,
+) -> CoreResult<Option<Bytes>> {
+    let notified = cancel.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    if cancelled.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    let mut guard = tokio::select! {
+        biased;
+        _ = &mut notified => return Ok(None),
+        g = inner.lock() => g,
+    };
+    if cancelled.load(Ordering::Acquire) {
+        guard.take();
+        return Ok(None);
+    }
+    let next = match guard.as_mut() {
+        None => return Ok(None),
+        Some(stream) => tokio::select! {
+            biased;
+            _ = &mut notified => None,
+            item = stream.next() => match item {
+                None => None,
+                Some(Ok(b)) => Some(b),
+                Some(Err(e)) => {
+                    guard.take();
+                    return Err(e);
+                }
+            }
+        },
+    };
+    if next.is_none() {
+        guard.take();
+    }
+    Ok(next)
 }
 
 #[cfg(feature = "python")]
@@ -572,64 +725,54 @@ impl NativeStream {
     pub fn read_chunk(&self, py: Python<'_>) -> PyResult<Option<Py<PyBytes>>> {
         let rt = runtime();
         let inner = Arc::clone(&self.inner);
+        let cancel = Arc::clone(&self.cancel);
+        let cancelled = Arc::clone(&self.cancelled);
         let chunk = py.allow_threads(|| -> CoreResult<Option<Bytes>> {
-            rt.block_on(async move {
-                let mut guard = inner.lock().await;
-                let next = match guard.as_mut() {
-                    None => return Ok(None),
-                    Some(stream) => match stream.next().await {
-                        None => None,
-                        Some(Ok(b)) => Some(b),
-                        Some(Err(e)) => {
-                            guard.take();
-                            return Err(e);
-                        }
-                    },
-                };
-                if next.is_none() {
-                    guard.take();
-                }
-                Ok(next)
-            })
+            rt.block_on(read_next_stream_chunk(inner, cancel, cancelled))
         })?;
         Ok(chunk.map(|b| PyBytes::new(py, &b).unbind()))
     }
 
     pub fn aread_chunk<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let inner = Arc::clone(&self.inner);
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let mut guard = inner.lock().await;
-            let next = match guard.as_mut() {
-                None => return Ok(None::<Vec<u8>>),
-                Some(stream) => match stream.next().await {
-                    None => None,
-                    Some(Ok(b)) => Some(b.to_vec()),
-                    Some(Err(e)) => {
-                        guard.take();
-                        return Err(PyErr::from(e));
-                    }
-                },
-            };
-            if next.is_none() {
-                guard.take();
-            }
-            Ok(next)
+        let cancel = Arc::clone(&self.cancel);
+        let cancelled = Arc::clone(&self.cancelled);
+        future_into_py_compat(py, async move {
+            read_next_stream_chunk(inner, cancel, cancelled)
+                .await
+                .map(|opt| opt.map(|b| b.to_vec()))
+                .map_err(PyErr::from)
         })
     }
 
     pub fn close(&self, py: Python<'_>) {
+        self.cancelled.store(true, Ordering::Release);
+        self.cancel.notify_waiters();
         let inner = Arc::clone(&self.inner);
         py.allow_threads(|| {
-            runtime().block_on(async move {
-                inner.lock().await.take();
-            });
+            let closed = if let Ok(mut guard) = inner.try_lock() {
+                guard.take();
+                true
+            } else {
+                false
+            };
+            if !closed {
+                runtime().spawn(async move {
+                    inner.lock().await.take();
+                });
+            }
         });
     }
 
     pub fn aclose<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.cancelled.store(true, Ordering::Release);
+        self.cancel.notify_waiters();
         let inner = Arc::clone(&self.inner);
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            inner.lock().await.take();
+        future_into_py_compat(py, async move {
+            let _ = tokio::time::timeout(Duration::from_millis(500), async {
+                inner.lock().await.take();
+            })
+            .await;
             Ok(())
         })
     }
@@ -709,27 +852,60 @@ pub(crate) struct RequestInput {
 struct ClientKey {
     verify: bool,
     ca_hash: Option<Vec<u8>>,
+    emu_gen: u64,
 }
 
+#[derive(Clone)]
 struct EmulationState {
     emulation: Emulation,
     ua_override: Option<String>,
     sec_ch_ua_override: Option<String>,
     impersonate: String,
+    generation: u64,
 }
 
 type EchDohClientKey = (Option<String>, Option<IpAddr>);
 
-#[cfg_attr(feature = "python", pyclass(name = "Session"))]
-pub struct NativeSession {
-    jar: Arc<Jar>,
+/// Runtime-bound connection pools & caches owned by a `NativeSession` for a single OS PID.
+/// Replaced lock-free on Unix `fork()` so child processes never inherit dead Tokio handles
+/// or mutexes locked by parent threads.
+struct SessionPools {
+    pid: u32,
     clients: Mutex<HashMap<ClientKey, Client>>,
     ech_doh_clients: Mutex<HashMap<EchDohClientKey, Client>>,
     h3_pool: H3Pool,
     ech_cache: EchCache,
     ticket_cache: TicketCache,
     doh_resolver: Option<DohResolver>,
-    emu_state: Mutex<EmulationState>,
+}
+
+impl SessionPools {
+    fn new(pid: u32, doh_resolver: Option<DohResolver>) -> Self {
+        Self {
+            pid,
+            clients: Mutex::new(HashMap::new()),
+            ech_doh_clients: Mutex::new(HashMap::new()),
+            h3_pool: Arc::new(H3PoolState::default()),
+            ech_cache: Arc::new(tokio::sync::Mutex::new(EchCacheInner::default())),
+            ticket_cache: Arc::new(Mutex::new(HashMap::new())),
+            doh_resolver,
+        }
+    }
+}
+
+struct PidEmuState {
+    pid: u32,
+    state: Mutex<EmulationState>,
+}
+
+#[cfg_attr(feature = "python", pyclass(name = "Session"))]
+pub struct NativeSession {
+    jar: Arc<Jar>,
+    pools: AtomicPtr<SessionPools>,
+    doh_url_cfg: Option<String>,
+    emu_gen: AtomicU64,
+    emu_state: AtomicPtr<PidEmuState>,
+    initial_impersonate: String,
     default_headers: HeaderMap,
     header_order: Option<Vec<String>>,
     tls_options: Option<TlsOptions>,
@@ -839,23 +1015,32 @@ impl NativeSession {
         let effective_ech_doh = cfg
             .ech_doh_url
             .filter(|s| !s.trim().is_empty())
-            .or(parsed_doh_url)
+            .or_else(|| parsed_doh_url.clone())
             .unwrap_or_else(|| DEFAULT_DOH_URL.to_string());
 
-        Ok(NativeSession {
-            jar: Arc::new(Jar::default()),
-            clients: Mutex::new(HashMap::new()),
-            ech_doh_clients: Mutex::new(HashMap::new()),
-            h3_pool: Arc::new(tokio::sync::Mutex::new(Default::default())),
-            ech_cache: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
-            ticket_cache: Arc::new(Mutex::new(HashMap::new())),
+        let cur_pid = std::process::id();
+        let pools = Box::into_raw(Box::new(SessionPools::new(
+            cur_pid,
             doh_resolver,
-            emu_state: Mutex::new(EmulationState {
+        )));
+        let emu_state = Box::into_raw(Box::new(PidEmuState {
+            pid: cur_pid,
+            state: Mutex::new(EmulationState {
                 emulation: resolved.emulation,
                 ua_override: resolved.ua_override,
                 sec_ch_ua_override: resolved.sec_ch_ua_override,
                 impersonate: resolved.canonical_name,
+                generation: 0,
             }),
+        }));
+
+        Ok(NativeSession {
+            jar: Arc::new(Jar::default()),
+            pools: AtomicPtr::new(pools),
+            doh_url_cfg: parsed_doh_url,
+            emu_gen: AtomicU64::new(0),
+            emu_state: AtomicPtr::new(emu_state),
+            initial_impersonate: cfg.impersonate,
             default_headers,
             header_order: cfg.header_order,
             tls_options: cfg.tls_options,
@@ -899,27 +1084,106 @@ impl NativeSession {
         })
     }
 
-    fn client_for(&self, verify: bool, ca_override: Option<&[u8]>) -> CoreResult<Client> {
+    fn pools(&self) -> &SessionPools {
+        let cur_pid = std::process::id();
+        loop {
+            let ptr = self.pools.load(Ordering::Acquire);
+            // SAFETY: `self.pools` always points to a valid heap `SessionPools` for the lifetime of `self`.
+            let cur = unsafe { &*ptr };
+            if cur.pid == cur_pid {
+                return cur;
+            }
+            let doh = self
+                .doh_url_cfg
+                .as_ref()
+                .and_then(|u| DohResolver::new(u.clone(), self.default_proxy.as_deref()).ok());
+            let fresh = Box::into_raw(Box::new(SessionPools::new(cur_pid, doh)));
+            match self
+                .pools
+                .compare_exchange(ptr, fresh, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => {
+                    // Intentionally leak `ptr` in a forked child: dropping parent Tokio handles/mutexes can deadlock.
+                    return unsafe { &*fresh };
+                }
+                Err(_) => unsafe {
+                    drop(Box::from_raw(fresh));
+                },
+            }
+        }
+    }
+
+    fn emu_state_lock(&self) -> &Mutex<EmulationState> {
+        let cur_pid = std::process::id();
+        loop {
+            let ptr = self.emu_state.load(Ordering::Acquire);
+            let cur = unsafe { &*ptr };
+            if cur.pid == cur_pid {
+                return &cur.state;
+            }
+            // Forked child: copy parent's emulation state non-blockingly if unlocked, else re-resolve initial preset.
+            let copied = match cur.state.try_lock() {
+                Ok(g) => g.clone(),
+                Err(_) => {
+                    let r = resolve_emulation(&self.initial_impersonate);
+                    EmulationState {
+                        emulation: r.emulation,
+                        ua_override: r.ua_override,
+                        sec_ch_ua_override: r.sec_ch_ua_override,
+                        impersonate: r.canonical_name,
+                        generation: self.emu_gen.load(Ordering::Acquire),
+                    }
+                }
+            };
+            let fresh = Box::into_raw(Box::new(PidEmuState {
+                pid: cur_pid,
+                state: Mutex::new(copied),
+            }));
+            match self
+                .emu_state
+                .compare_exchange(ptr, fresh, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => {
+                    return unsafe { &(*fresh).state };
+                }
+                Err(_) => unsafe {
+                    drop(Box::from_raw(fresh));
+                },
+            }
+        }
+    }
+
+    fn snapshot_emulation(&self) -> EmulationState {
+        self.emu_state_lock()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    fn client_for(
+        &self,
+        verify: bool,
+        ca_override: Option<&[u8]>,
+        emu_snap: &EmulationState,
+    ) -> CoreResult<Client> {
+        let pools = self.pools();
         let effective_ca: Option<&[u8]> = ca_override.or(self.ca_bundle.as_deref());
         let key = ClientKey {
             verify,
             ca_hash: effective_ca.map(|b| b.to_vec()),
+            emu_gen: emu_snap.generation,
         };
 
-        let mut cache = self.clients.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(c) = cache.get(&key) {
-            return Ok(c.clone());
+        {
+            let cache = pools.clients.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(c) = cache.get(&key) {
+                return Ok(c.clone());
+            }
         }
 
-        let emu = self
-            .emu_state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .emulation
-            .clone();
-
+        // Build `wreq::Client` OUTSIDE the cache mutex so concurrent threads do not stall on PEM/SSL_CTX init.
         let mut b = Client::builder()
-            .emulation(emu)
+            .emulation(emu_snap.emulation.clone())
             .cookie_provider(Arc::clone(&self.jar))
             .timeout(self.timeout)
             .tls_cert_verification(verify)
@@ -980,7 +1244,7 @@ impl NativeSession {
         {
             b = b.tls_keylog(KeyLog::from_env());
         }
-        if let Some(ref doh) = self.doh_resolver {
+        if let Some(ref doh) = pools.doh_resolver {
             b = b.dns_resolver(doh.clone());
         } else if self.system_dns {
             b = b.no_hickory_dns();
@@ -1011,14 +1275,29 @@ impl NativeSession {
         let client = b
             .build()
             .map_err(|e| CoreError::runtime(format!("[builder] {}", error_chain(&e))))?;
-        if cache.len() >= 16 {
-            cache.clear();
-        }
-        cache.insert(key, client.clone());
-        Ok(client)
+
+        let mut evicted: Option<Client> = None;
+        let out = {
+            let mut cache = pools.clients.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(existing) = cache.get(&key) {
+                existing.clone()
+            } else if self.emu_gen.load(Ordering::Acquire) == emu_snap.generation {
+                if cache.len() >= 16 {
+                    if let Some(drop_key) = cache.keys().next().cloned() {
+                        evicted = cache.remove(&drop_key);
+                    }
+                }
+                cache.insert(key, client.clone());
+                client
+            } else {
+                client
+            }
+        };
+        drop(evicted);
+        Ok(out)
     }
 
-    fn prepare_core(&self, req: &RequestInput) -> CoreResult<PreparedWreq> {
+    fn prepare_core(&self, req: &RequestInput, emu_snap: &EmulationState) -> CoreResult<PreparedWreq> {
         let m = Method::from_str(&req.method.to_uppercase())
             .map_err(|e| CoreError::value(format!("Invalid HTTP method: {e}")))?;
 
@@ -1035,7 +1314,7 @@ impl NativeSession {
         let uri_str = final_url.as_str();
 
         let use_verify = req.verify.unwrap_or(self.verify);
-        let client = self.client_for(use_verify, req.ca_bundle.as_deref())?;
+        let client = self.client_for(use_verify, req.ca_bundle.as_deref(), emu_snap)?;
 
         let eff_redirects = req.allow_redirects.unwrap_or(self.follow_redirects);
         let use_cookie_redir = !req.cookies.is_empty() && eff_redirects && req.files.is_empty();
@@ -1078,8 +1357,7 @@ impl NativeSession {
             rb = rb.emulation(res.emulation);
             (res.ua_override, res.sec_ch_ua_override)
         } else {
-            let st = self.emu_state.lock().unwrap_or_else(|p| p.into_inner());
-            (st.ua_override.clone(), st.sec_ch_ua_override.clone())
+            (emu_snap.ua_override.clone(), emu_snap.sec_ch_ua_override.clone())
         };
 
         if let Some(ref order) = req.header_order {
@@ -1246,6 +1524,7 @@ impl NativeSession {
     fn prepare_h3_core(
         &self,
         req: &RequestInput,
+        emu_snap: &EmulationState,
     ) -> CoreResult<(Option<H3RequestSpec>, Option<tcp_ech::TcpEchSpec>)> {
         if self.http3_only && req.http3 == Some(false) {
             return Err(CoreError::value(
@@ -1314,11 +1593,10 @@ impl NativeSession {
             let res = resolve_emulation(preset);
             (res.canonical_name, res.ua_override, res.sec_ch_ua_override)
         } else {
-            let st = self.emu_state.lock().unwrap_or_else(|p| p.into_inner());
             (
-                st.impersonate.clone(),
-                st.ua_override.clone(),
-                st.sec_ch_ua_override.clone(),
+                emu_snap.impersonate.clone(),
+                emu_snap.ua_override.clone(),
+                emu_snap.sec_ch_ua_override.clone(),
             )
         };
 
@@ -1495,13 +1773,16 @@ impl NativeSession {
         eff_proxy: Option<&str>,
         eff_local_addr: Option<IpAddr>,
     ) -> CoreResult<Client> {
+        let pools = self.pools();
         let key: EchDohClientKey = (eff_proxy.map(ToString::to_string), eff_local_addr);
-        let mut guard = self
-            .ech_doh_clients
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        if let Some(c) = guard.get(&key) {
-            return Ok(c.clone());
+        {
+            let guard = pools
+                .ech_doh_clients
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(c) = guard.get(&key) {
+                return Ok(c.clone());
+            }
         }
         let mut b = Client::builder()
             .timeout(self.timeout)
@@ -1535,11 +1816,26 @@ impl NativeSession {
         let client = b
             .build()
             .map_err(|e| CoreError::runtime(format!("[builder] {}", error_chain(&e))))?;
-        if guard.len() >= 16 {
-            guard.clear();
-        }
-        guard.insert(key, client.clone());
-        Ok(client)
+        let mut evicted: Option<Client> = None;
+        let out = {
+            let mut guard = pools
+                .ech_doh_clients
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(existing) = guard.get(&key) {
+                existing.clone()
+            } else {
+                if guard.len() >= 16 {
+                    if let Some(drop_key) = guard.keys().next().cloned() {
+                        evicted = guard.remove(&drop_key);
+                    }
+                }
+                guard.insert(key, client.clone());
+                client
+            }
+        };
+        drop(evicted);
+        Ok(out)
     }
 
     fn doh_client_for(
@@ -1595,7 +1891,7 @@ impl NativeSession {
                 && self.local_address.is_none()
                 && !has_interface;
             if same_as_session {
-                if let Some(ref doh) = self.doh_resolver {
+                if let Some(ref doh) = self.pools().doh_resolver {
                     return Ok(Some(doh.client().clone()));
                 }
             }
@@ -1607,14 +1903,16 @@ impl NativeSession {
 
     #[allow(dead_code)]
     pub(crate) fn execute_sync_core(&self, req: &RequestInput) -> CoreResult<NativeResponse> {
-        let (h3_spec, tcp_ech_spec) = self.prepare_h3_core(req)?;
+        let emu_snap = self.snapshot_emulation();
+        let (h3_spec, tcp_ech_spec) = self.prepare_h3_core(req, &emu_snap)?;
         let doh_client = self.doh_client_for(&h3_spec, &tcp_ech_spec)?;
-        let rb = self.prepare_core(req)?;
+        let rb = self.prepare_core(req, &emu_snap)?;
+        let pools = self.pools();
         let jar = Arc::clone(&self.jar);
-        let h3_pool = Arc::clone(&self.h3_pool);
-        let ech_cache = Arc::clone(&self.ech_cache);
-        let ticket_cache = Arc::clone(&self.ticket_cache);
-        let doh_resolver = self.doh_resolver.clone();
+        let h3_pool = Arc::clone(&pools.h3_pool);
+        let ech_cache = Arc::clone(&pools.ech_cache);
+        let ticket_cache = Arc::clone(&pools.ticket_cache);
+        let doh_resolver = pools.doh_resolver.clone();
         runtime().block_on(finish_dual_response(
             rb,
             h3_spec,
@@ -1630,14 +1928,16 @@ impl NativeSession {
 
     #[allow(dead_code)]
     pub(crate) fn execute_stream_sync_core(&self, req: &RequestInput) -> CoreResult<NativeStream> {
-        let (h3_spec, tcp_ech_spec) = self.prepare_h3_core(req)?;
+        let emu_snap = self.snapshot_emulation();
+        let (h3_spec, tcp_ech_spec) = self.prepare_h3_core(req, &emu_snap)?;
         let doh_client = self.doh_client_for(&h3_spec, &tcp_ech_spec)?;
-        let rb = self.prepare_core(req)?;
+        let rb = self.prepare_core(req, &emu_snap)?;
+        let pools = self.pools();
         let jar = Arc::clone(&self.jar);
-        let h3_pool = Arc::clone(&self.h3_pool);
-        let ech_cache = Arc::clone(&self.ech_cache);
-        let ticket_cache = Arc::clone(&self.ticket_cache);
-        let doh_resolver = self.doh_resolver.clone();
+        let h3_pool = Arc::clone(&pools.h3_pool);
+        let ech_cache = Arc::clone(&pools.ech_cache);
+        let ticket_cache = Arc::clone(&pools.ticket_cache);
+        let doh_resolver = pools.doh_resolver.clone();
         runtime().block_on(start_dual_stream(
             rb,
             h3_spec,
@@ -1662,7 +1962,8 @@ impl NativeSession {
         timeout: Option<f64>,
         impersonate: Option<&str>,
     ) -> CoreResult<(u16, HashMap<String, String>, Option<String>, wreq::ws::WebSocket)> {
-        let client = self.client_for(verify.unwrap_or(self.verify), ca_bundle)?;
+        let emu_snap = self.snapshot_emulation();
+        let client = self.client_for(verify.unwrap_or(self.verify), ca_bundle, &emu_snap)?;
         let mut ws_req = client.websocket(url);
         if let Some(preset) = impersonate {
             let res = resolve_emulation(preset);
@@ -1710,19 +2011,21 @@ impl NativeSession {
         specs: &[RequestInput],
         concurrency: usize,
     ) -> CoreResult<Vec<CoreResult<NativeResponse>>> {
+        let emu_snap = self.snapshot_emulation();
         let mut builders = Vec::with_capacity(specs.len());
         for spec in specs {
-            let (h3_spec, tcp_ech_spec) = self.prepare_h3_core(spec)?;
+            let (h3_spec, tcp_ech_spec) = self.prepare_h3_core(spec, &emu_snap)?;
             let doh_client = self.doh_client_for(&h3_spec, &tcp_ech_spec)?;
-            let rb = self.prepare_core(spec)?;
+            let rb = self.prepare_core(spec, &emu_snap)?;
             builders.push((rb, h3_spec, tcp_ech_spec, doh_client));
         }
 
+        let pools = self.pools();
         let jar = Arc::clone(&self.jar);
-        let h3_pool = Arc::clone(&self.h3_pool);
-        let ech_cache = Arc::clone(&self.ech_cache);
-        let ticket_cache = Arc::clone(&self.ticket_cache);
-        let doh_resolver = self.doh_resolver.clone();
+        let h3_pool = Arc::clone(&pools.h3_pool);
+        let ech_cache = Arc::clone(&pools.ech_cache);
+        let ticket_cache = Arc::clone(&pools.ticket_cache);
+        let doh_resolver = pools.doh_resolver.clone();
         let limit = concurrency.clamp(1, specs.len().max(1)).min(4096);
 
         let results = runtime().block_on(async move {
@@ -1921,30 +2224,50 @@ impl NativeSession {
     pub(crate) fn set_impersonate_core(&self, preset: &str) {
         let resolved = resolve_emulation(preset);
         {
-            let mut st = self.emu_state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut st = self
+                .emu_state_lock()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let next_gen = st.generation.wrapping_add(1);
             st.emulation = resolved.emulation;
             st.ua_override = resolved.ua_override;
             st.sec_ch_ua_override = resolved.sec_ch_ua_override;
             st.impersonate = resolved.canonical_name;
+            st.generation = next_gen;
+            self.emu_gen.store(next_gen, Ordering::Release);
         }
-        let mut cache = self.clients.lock().unwrap_or_else(|p| p.into_inner());
-        cache.clear();
-        clear_h3_pool_sync(&self.h3_pool);
-        self.ticket_cache
+        let pools = self.pools();
+        let drained_clients: Vec<Client> = {
+            let mut cache = pools.clients.lock().unwrap_or_else(|p| p.into_inner());
+            cache.drain().map(|(_, c)| c).collect()
+        };
+        drop(drained_clients);
+        clear_h3_pool_sync(&pools.h3_pool);
+        pools
+            .ticket_cache
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clear();
     }
 
     pub(crate) fn close_core(&self) {
-        let mut cache = self.clients.lock().unwrap_or_else(|p| p.into_inner());
-        cache.clear();
-        self.ech_doh_clients
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clear();
-        clear_h3_pool_sync(&self.h3_pool);
-        self.ticket_cache
+        let pools = self.pools();
+        let drained_clients: Vec<Client> = {
+            let mut cache = pools.clients.lock().unwrap_or_else(|p| p.into_inner());
+            cache.drain().map(|(_, c)| c).collect()
+        };
+        let drained_doh: Vec<Client> = {
+            let mut cache = pools
+                .ech_doh_clients
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            cache.drain().map(|(_, c)| c).collect()
+        };
+        drop(drained_clients);
+        drop(drained_doh);
+        clear_h3_pool_sync(&pools.h3_pool);
+        pools
+            .ticket_cache
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clear();
@@ -1953,18 +2276,42 @@ impl NativeSession {
 
 impl Drop for NativeSession {
     fn drop(&mut self) {
-        let mut cache = self.clients.lock().unwrap_or_else(|p| p.into_inner());
-        cache.clear();
-        self.ech_doh_clients
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clear();
+        let cur_pid = std::process::id();
+        let emu_ptr = self.emu_state.load(Ordering::Acquire);
+        if !emu_ptr.is_null() && unsafe { (*emu_ptr).pid } == cur_pid {
+            unsafe {
+                drop(Box::from_raw(emu_ptr));
+            }
+        }
+        let ptr = self.pools.load(Ordering::Acquire);
+        if ptr.is_null() {
+            return;
+        }
+        // SAFETY: Exclusive `&mut self` guarantees no concurrent readers of `self.pools`.
+        let owner_pid = unsafe { (*ptr).pid };
+        if owner_pid != cur_pid {
+            // Forked child dropping parent's session without touching it: do not drop dead parent Tokio handles.
+            return;
+        }
+        let pools = unsafe { Box::from_raw(ptr) };
+        {
+            let mut cache = pools.clients.lock().unwrap_or_else(|p| p.into_inner());
+            cache.clear();
+        }
+        {
+            let mut cache = pools
+                .ech_doh_clients
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            cache.clear();
+        }
         // If active `NativeStream`s still hold a clone of `h3_pool`, let `H3PoolInner::drop`
         // tear down the QUIC endpoints cleanly once the last stream closes.
-        if Arc::strong_count(&self.h3_pool) == 1 {
-            clear_h3_pool_sync(&self.h3_pool);
+        if Arc::strong_count(&pools.h3_pool) == 1 {
+            clear_h3_pool_sync(&pools.h3_pool);
         }
-        self.ticket_cache
+        pools
+            .ticket_cache
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clear();
@@ -2287,6 +2634,8 @@ async fn start_dual_stream(
                     ech_accepted: out.ech_accepted,
                     tls_resumed: out.tls_resumed,
                     inner: Arc::new(tokio::sync::Mutex::new(Some(stream))),
+                    cancel: Arc::new(tokio::sync::Notify::new()),
+                    cancelled: Arc::new(AtomicBool::new(false)),
                 });
             }
             Err(e) if explicit_ech || e.starts_with("[redirect_hop]") => {
@@ -2375,6 +2724,8 @@ async fn start_stream(rb: PreparedWreq, jar: Arc<Jar>) -> CoreResult<NativeStrea
         ech_accepted: false,
         tls_resumed: false,
         inner: Arc::new(tokio::sync::Mutex::new(Some(stream))),
+        cancel: Arc::new(tokio::sync::Notify::new()),
+        cancelled: Arc::new(AtomicBool::new(false)),
     })
 }
 
@@ -2596,27 +2947,7 @@ impl NativeSession {
             allow_redirects, verify, ca_bundle, header_order, impersonate, local_address,
             http3, alt_svc_port, ech, ech_config_list,
         )?;
-        let (h3_spec, tcp_ech_spec) = self.prepare_h3_core(&req)?;
-        let doh_client = self.doh_client_for(&h3_spec, &tcp_ech_spec)?;
-        let rb = self.prepare_core(&req)?;
-        let jar = Arc::clone(&self.jar);
-        let h3_pool = Arc::clone(&self.h3_pool);
-        let ech_cache = Arc::clone(&self.ech_cache);
-        let ticket_cache = Arc::clone(&self.ticket_cache);
-        let doh_resolver = self.doh_resolver.clone();
-        Ok(py.allow_threads(move || {
-            runtime().block_on(finish_dual_response(
-                rb,
-                h3_spec,
-                tcp_ech_spec,
-                jar,
-                h3_pool,
-                ech_cache,
-                ticket_cache,
-                doh_resolver,
-                doh_client,
-            ))
-        })?)
+        Ok(py.allow_threads(|| self.execute_sync_core(&req))?)
     }
 
     #[pyo3(signature = (
@@ -2656,15 +2987,26 @@ impl NativeSession {
             allow_redirects, verify, ca_bundle, header_order, impersonate, local_address,
             http3, alt_svc_port, ech, ech_config_list,
         )?;
-        let (h3_spec, tcp_ech_spec) = self.prepare_h3_core(&req)?;
-        let doh_client = self.doh_client_for(&h3_spec, &tcp_ech_spec)?;
-        let rb = self.prepare_core(&req)?;
-        let jar = Arc::clone(&self.jar);
-        let h3_pool = Arc::clone(&self.h3_pool);
-        let ech_cache = Arc::clone(&self.ech_cache);
-        let ticket_cache = Arc::clone(&self.ticket_cache);
-        let doh_resolver = self.doh_resolver.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        let (rb, h3_spec, tcp_ech_spec, doh_client, jar, h3_pool, ech_cache, ticket_cache, doh_resolver) =
+            py.allow_threads(|| -> CoreResult<_> {
+                let emu_snap = self.snapshot_emulation();
+                let (h3_spec, tcp_ech_spec) = self.prepare_h3_core(&req, &emu_snap)?;
+                let doh_client = self.doh_client_for(&h3_spec, &tcp_ech_spec)?;
+                let rb = self.prepare_core(&req, &emu_snap)?;
+                let pools = self.pools();
+                Ok((
+                    rb,
+                    h3_spec,
+                    tcp_ech_spec,
+                    doh_client,
+                    Arc::clone(&self.jar),
+                    Arc::clone(&pools.h3_pool),
+                    Arc::clone(&pools.ech_cache),
+                    Arc::clone(&pools.ticket_cache),
+                    pools.doh_resolver.clone(),
+                ))
+            })?;
+        future_into_py_compat(py, async move {
             finish_dual_response(
                 rb,
                 h3_spec,
@@ -2718,27 +3060,7 @@ impl NativeSession {
             allow_redirects, verify, ca_bundle, header_order, impersonate, local_address,
             http3, alt_svc_port, ech, ech_config_list,
         )?;
-        let (h3_spec, tcp_ech_spec) = self.prepare_h3_core(&req)?;
-        let doh_client = self.doh_client_for(&h3_spec, &tcp_ech_spec)?;
-        let rb = self.prepare_core(&req)?;
-        let jar = Arc::clone(&self.jar);
-        let h3_pool = Arc::clone(&self.h3_pool);
-        let ech_cache = Arc::clone(&self.ech_cache);
-        let ticket_cache = Arc::clone(&self.ticket_cache);
-        let doh_resolver = self.doh_resolver.clone();
-        Ok(py.allow_threads(move || {
-            runtime().block_on(start_dual_stream(
-                rb,
-                h3_spec,
-                tcp_ech_spec,
-                jar,
-                h3_pool,
-                ech_cache,
-                ticket_cache,
-                doh_resolver,
-                doh_client,
-            ))
-        })?)
+        Ok(py.allow_threads(|| self.execute_stream_sync_core(&req))?)
     }
 
     #[pyo3(signature = (
@@ -2778,15 +3100,26 @@ impl NativeSession {
             allow_redirects, verify, ca_bundle, header_order, impersonate, local_address,
             http3, alt_svc_port, ech, ech_config_list,
         )?;
-        let (h3_spec, tcp_ech_spec) = self.prepare_h3_core(&req)?;
-        let doh_client = self.doh_client_for(&h3_spec, &tcp_ech_spec)?;
-        let rb = self.prepare_core(&req)?;
-        let jar = Arc::clone(&self.jar);
-        let h3_pool = Arc::clone(&self.h3_pool);
-        let ech_cache = Arc::clone(&self.ech_cache);
-        let ticket_cache = Arc::clone(&self.ticket_cache);
-        let doh_resolver = self.doh_resolver.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        let (rb, h3_spec, tcp_ech_spec, doh_client, jar, h3_pool, ech_cache, ticket_cache, doh_resolver) =
+            py.allow_threads(|| -> CoreResult<_> {
+                let emu_snap = self.snapshot_emulation();
+                let (h3_spec, tcp_ech_spec) = self.prepare_h3_core(&req, &emu_snap)?;
+                let doh_client = self.doh_client_for(&h3_spec, &tcp_ech_spec)?;
+                let rb = self.prepare_core(&req, &emu_snap)?;
+                let pools = self.pools();
+                Ok((
+                    rb,
+                    h3_spec,
+                    tcp_ech_spec,
+                    doh_client,
+                    Arc::clone(&self.jar),
+                    Arc::clone(&pools.h3_pool),
+                    Arc::clone(&pools.ech_cache),
+                    Arc::clone(&pools.ticket_cache),
+                    pools.doh_resolver.clone(),
+                ))
+            })?;
+        future_into_py_compat(py, async move {
             start_dual_stream(
                 rb,
                 h3_spec,
@@ -2812,39 +3145,24 @@ impl NativeSession {
         proxy: Option<String>,
         verify: Option<bool>,
     ) -> PyResult<NativeWebSocket> {
-        let client = self.client_for(verify.unwrap_or(self.verify), None)?;
-        let mut ws_req = client.websocket(url);
-        let mut hdr_map = HeaderMap::new();
-        for (k, v) in dict_pairs(headers)? {
-            if let (Ok(hn), Ok(hv)) = (HeaderName::from_str(&k), HeaderValue::from_str(&v)) {
-                hdr_map.insert(hn, hv);
-            }
-        }
-        if !hdr_map.is_empty() {
-            ws_req = ws_req.headers(hdr_map);
-        }
-        if let Some(p) = proxy {
-            let px = Proxy::all(p.as_str())
-                .map_err(|e| PyValueError::new_err(format!("Invalid proxy '{p}': {}", error_chain(&e))))?;
-            ws_req = ws_req.proxy(px);
-        }
-        Ok(py.allow_threads(move || {
-            runtime().block_on(async move {
-                let ws_resp = ws_req.send().await.map_err(net_err)?;
-                let status_code = ws_resp.status().as_u16();
-                let headers = collect_headers(ws_resp.headers());
-                let ws = ws_resp.into_websocket().await.map_err(net_err)?;
-                let protocol = ws
-                    .protocol()
-                    .and_then(|v| v.to_str().ok())
-                    .map(|s| s.to_string());
-                Ok::<_, CoreError>(NativeWebSocket::from_ws(
-                    status_code,
-                    headers,
-                    protocol,
-                    ws,
-                ))
-            })
+        let header_pairs = dict_pairs(headers)?;
+        let url_owned = url.to_string();
+        Ok(py.allow_threads(|| -> CoreResult<NativeWebSocket> {
+            let (status_code, resp_headers, protocol, ws) = self.ws_connect_sync_core(
+                &url_owned,
+                &header_pairs,
+                proxy.as_deref(),
+                verify,
+                None,
+                None,
+                None,
+            )?;
+            Ok(NativeWebSocket::from_ws(
+                status_code,
+                resp_headers,
+                protocol,
+                ws,
+            ))
         })?)
     }
 
@@ -2857,32 +3175,45 @@ impl NativeSession {
         proxy: Option<String>,
         verify: Option<bool>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let client = self.client_for(verify.unwrap_or(self.verify), None)?;
-        let mut ws_req = client.websocket(url);
-        let mut hdr_map = HeaderMap::new();
-        for (k, v) in dict_pairs(headers)? {
-            if let (Ok(hn), Ok(hv)) = (HeaderName::from_str(&k), HeaderValue::from_str(&v)) {
-                hdr_map.insert(hn, hv);
+        let header_pairs = dict_pairs(headers)?;
+        let url_owned = url.to_string();
+        let ws_req = py.allow_threads(|| -> CoreResult<_> {
+            let emu_snap = self.snapshot_emulation();
+            let client = self.client_for(verify.unwrap_or(self.verify), None, &emu_snap)?;
+            let mut ws_req = client.websocket(&url_owned);
+            let mut hdr_map = HeaderMap::new();
+            for (k, v) in &header_pairs {
+                if let (Ok(hn), Ok(hv)) = (HeaderName::from_str(k), HeaderValue::from_str(v)) {
+                    hdr_map.insert(hn, hv);
+                }
             }
-        }
-        if !hdr_map.is_empty() {
-            ws_req = ws_req.headers(hdr_map);
-        }
-        if let Some(p) = proxy {
-            let px = Proxy::all(p.as_str())
-                .map_err(|e| PyValueError::new_err(format!("Invalid proxy '{p}': {}", error_chain(&e))))?;
-            ws_req = ws_req.proxy(px);
-        }
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let ws_resp = ws_req.send().await.map_err(net_py_err)?;
-            let status_code = ws_resp.status().as_u16();
-            let headers = collect_headers(ws_resp.headers());
-            let ws = ws_resp.into_websocket().await.map_err(net_py_err)?;
-            let protocol = ws
-                .protocol()
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.to_string());
-            Ok(NativeWebSocket::from_ws(status_code, headers, protocol, ws))
+            if !hdr_map.is_empty() {
+                ws_req = ws_req.headers(hdr_map);
+            }
+            if let Some(ref p) = proxy {
+                let px = Proxy::all(p.as_str()).map_err(|e| {
+                    CoreError::value(format!("Invalid proxy '{p}': {}", error_chain(&e)))
+                })?;
+                ws_req = ws_req.proxy(px);
+            }
+            Ok(ws_req)
+        })?;
+        let eff_timeout = self.timeout;
+        future_into_py_compat(py, async move {
+            let fut = async move {
+                let ws_resp = ws_req.send().await.map_err(net_py_err)?;
+                let status_code = ws_resp.status().as_u16();
+                let headers = collect_headers(ws_resp.headers());
+                let ws = ws_resp.into_websocket().await.map_err(net_py_err)?;
+                let protocol = ws
+                    .protocol()
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.to_string());
+                Ok::<_, PyErr>(NativeWebSocket::from_ws(status_code, headers, protocol, ws))
+            };
+            tokio::time::timeout(eff_timeout, fut)
+                .await
+                .map_err(|_| pyo3::exceptions::PyRuntimeError::new_err("[timeout] WebSocket connect timed out"))?
         })
     }
 
@@ -2916,8 +3247,8 @@ impl NativeSession {
         self.delete_cookie_core(name, domain, path);
     }
 
-    pub fn set_impersonate(&self, preset: &str) {
-        self.set_impersonate_core(preset);
+    pub fn set_impersonate(&self, py: Python<'_>, preset: &str) {
+        py.allow_threads(|| self.set_impersonate_core(preset));
     }
 
     #[pyo3(signature = (specs, concurrency = 50))]
@@ -3067,32 +3398,37 @@ impl NativeSession {
         self.clear_cookies_core();
     }
 
-    pub fn close(&self) {
-        self.close_core();
+    pub fn close(&self, py: Python<'_>) {
+        py.allow_threads(|| self.close_core());
     }
 
-    pub fn clear_h3_pool(&self) {
-        clear_h3_pool_sync(&self.h3_pool);
+    pub fn clear_h3_pool(&self, py: Python<'_>) {
+        py.allow_threads(|| clear_h3_pool_sync(&self.pools().h3_pool));
     }
 
     pub fn h3_ticket_cache_len(&self) -> usize {
-        self.ticket_cache
+        self.pools()
+            .ticket_cache
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .len()
     }
 
     pub fn client_cache_len(&self) -> usize {
-        self.clients.lock().unwrap_or_else(|p| p.into_inner()).len()
+        self.pools()
+            .clients
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len()
     }
 
     pub fn h3_pool_len(&self) -> usize {
-        self.h3_pool.try_lock().map(|g| g.conns.len()).unwrap_or(0)
+        self.pools().h3_pool.len()
     }
 
     #[getter]
     pub fn impersonate(&self) -> String {
-        self.emu_state
+        self.emu_state_lock()
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .impersonate
@@ -3211,5 +3547,94 @@ mod tests {
         sanitize_redirect_headers(&mut h_cross, &a, &b, false);
         let keys_cross: Vec<&str> = h_cross.iter().map(|(k, _)| k.as_str()).collect();
         assert_eq!(keys_cross, vec!["Content-Type", "X-Trace"]);
+    }
+
+    #[test]
+    fn test_native_session_multithreaded_impersonate_and_pool_cleanup() {
+        let cfg = SessionConfig {
+            impersonate: "chrome_149".to_string(),
+            timeout: 10.0,
+            follow_redirects: true,
+            max_redirects: 10,
+            verify_ssl: true,
+            proxy: None,
+            headers: Vec::new(),
+            ca_bundle: None,
+            client_cert: None,
+            client_key: None,
+            header_order: None,
+            tls_options: None,
+            http2_options: None,
+            http2_raw: None,
+            quic_options: None,
+            http1_only: false,
+            http2_only: false,
+            http3: false,
+            http3_only: false,
+            ech: false,
+            ech_doh_url: None,
+            doh_url: None,
+            resolve_entries: Vec::new(),
+            local_address: None,
+            interface: None,
+            tls_info: false,
+            connect_timeout: None,
+            read_timeout: None,
+            pool_max_idle_per_host: None,
+            pool_idle_timeout: None,
+            keylog_file: None,
+            system_dns: false,
+            tcp_nodelay: None,
+            tcp_keepalive: None,
+        };
+        let sess = Arc::new(NativeSession::from_config(cfg).expect("session init"));
+        let mut threads = Vec::new();
+        let presets = ["chrome_149", "firefox_151", "safari_26_4", "edge_148"];
+        for tid in 0..8usize {
+            let s = Arc::clone(&sess);
+            threads.push(std::thread::spawn(move || {
+                for i in 0..15usize {
+                    let preset = presets[(tid + i) % presets.len()];
+                    s.set_impersonate_core(preset);
+                    let snap = s.snapshot_emulation();
+                    let _ = s.client_for(true, None, &snap);
+                    if i % 5 == 0 {
+                        // Also exercises non-Tokio thread pool clear + Arc::strong_count > 1 safety.
+                        h3_transport::clear_h3_pool_sync(&s.pools().h3_pool);
+                    }
+                    if i % 7 == 0 {
+                        s.close_core();
+                    }
+                    let _ = s.snapshot_emulation().impersonate;
+                }
+            }));
+        }
+        for t in threads {
+            t.join().expect("worker thread panicked");
+        }
+        sess.close_core();
+    }
+
+    #[test]
+    fn test_stream_read_unblocks_immediately_on_cross_thread_cancel() {
+        let pending_stream: BodyStream = Box::pin(futures_util::stream::pending::<CoreResult<Bytes>>());
+        let inner = Arc::new(tokio::sync::Mutex::new(Some(pending_stream)));
+        let cancel = Arc::new(tokio::sync::Notify::new());
+        let cancelled = Arc::new(AtomicBool::new(false));
+
+        let inner_r = Arc::clone(&inner);
+        let cancel_r = Arc::clone(&cancel);
+        let cancelled_r = Arc::clone(&cancelled);
+        let reader = std::thread::spawn(move || {
+            runtime().block_on(read_next_stream_chunk(inner_r, cancel_r, cancelled_r))
+        });
+
+        std::thread::sleep(Duration::from_millis(60));
+        let t0 = Instant::now();
+        cancelled.store(true, Ordering::Release);
+        cancel.notify_waiters();
+        let res = reader.join().expect("reader thread panicked");
+        assert!(res.expect("read returned error").is_none());
+        assert!(t0.elapsed() < Duration::from_secs(1));
     }
 }

@@ -26,8 +26,8 @@ use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::sync::Notify;
 use wreq::ws::message::{CloseCode, CloseFrame, Message};
@@ -51,19 +51,51 @@ struct WsHandle {
     cancelled: Arc<AtomicBool>,
 }
 
+struct PidStore<V> {
+    pid: u32,
+    map: RwLock<HashMap<String, V>>,
+}
+
+fn pid_registry<V>(slot: &'static AtomicPtr<PidStore<V>>) -> &'static RwLock<HashMap<String, V>> {
+    let cur_pid = std::process::id();
+    loop {
+        let ptr = slot.load(Ordering::Acquire);
+        if !ptr.is_null() {
+            // SAFETY: `PidStore` instances installed in `slot` are leaked for the process lifetime.
+            let store = unsafe { &*ptr };
+            if store.pid == cur_pid {
+                return &store.map;
+            }
+        }
+        let fresh = Box::into_raw(Box::new(PidStore {
+            pid: cur_pid,
+            map: RwLock::new(HashMap::new()),
+        }));
+        match slot.compare_exchange(ptr, fresh, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => {
+                // Never drop parent's forked `PidStore` in a child process.
+                return unsafe { &(*fresh).map };
+            }
+            Err(_) => unsafe {
+                drop(Box::from_raw(fresh));
+            },
+        }
+    }
+}
+
 fn sessions() -> &'static RwLock<HashMap<String, Arc<NativeSession>>> {
-    static STORE: OnceLock<RwLock<HashMap<String, Arc<NativeSession>>>> = OnceLock::new();
-    STORE.get_or_init(|| RwLock::new(HashMap::new()))
+    static STORE: AtomicPtr<PidStore<Arc<NativeSession>>> = AtomicPtr::new(std::ptr::null_mut());
+    pid_registry(&STORE)
 }
 
 fn streams() -> &'static RwLock<HashMap<String, Arc<StreamHandle>>> {
-    static STORE: OnceLock<RwLock<HashMap<String, Arc<StreamHandle>>>> = OnceLock::new();
-    STORE.get_or_init(|| RwLock::new(HashMap::new()))
+    static STORE: AtomicPtr<PidStore<Arc<StreamHandle>>> = AtomicPtr::new(std::ptr::null_mut());
+    pid_registry(&STORE)
 }
 
 fn websockets() -> &'static RwLock<HashMap<String, Arc<WsHandle>>> {
-    static STORE: OnceLock<RwLock<HashMap<String, Arc<WsHandle>>>> = OnceLock::new();
-    STORE.get_or_init(|| RwLock::new(HashMap::new()))
+    static STORE: AtomicPtr<PidStore<Arc<WsHandle>>> = AtomicPtr::new(std::ptr::null_mut());
+    pid_registry(&STORE)
 }
 
 fn next_handle_id(prefix: &str) -> String {
@@ -1143,13 +1175,16 @@ pub fn capi_destroy_all_sessions() -> *mut c_char {
         }
         if !drained_streams.is_empty() || !drained_ws.is_empty() {
             runtime().block_on(async move {
-                for st in drained_streams {
+                let st_futs = drained_streams.into_iter().map(|st| async move {
                     let _ = tokio::time::timeout(Duration::from_millis(250), async {
                         st.stream.inner.lock().await.take();
                     })
                     .await;
-                }
-                for ws in drained_ws {
+                });
+                let ws_futs = drained_ws.into_iter().map(|ws| async move {
+                    if let Ok(mut sg) = ws.stream.try_lock() {
+                        sg.take();
+                    }
                     if let Ok(mut guard) =
                         tokio::time::timeout(Duration::from_millis(500), ws.sink.lock()).await
                     {
@@ -1165,7 +1200,12 @@ pub fn capi_destroy_all_sessions() -> *mut c_char {
                             .await;
                         }
                     }
-                }
+                });
+                futures_util::future::join(
+                    futures_util::future::join_all(st_futs),
+                    futures_util::future::join_all(ws_futs),
+                )
+                .await;
             });
         }
         Ok(json!({
@@ -1250,11 +1290,13 @@ pub unsafe fn capi_stream_open(request_json: *const c_char) -> *mut c_char {
             "history": history,
             "peer_certificate_base64": peer_cert_b64,
         });
+        let cancel = Arc::clone(&st.cancel);
+        let cancelled = Arc::clone(&st.cancelled);
         let handle = Arc::new(StreamHandle {
             stream: st,
             _session: session,
-            cancel: Arc::new(Notify::new()),
-            cancelled: Arc::new(AtomicBool::new(false)),
+            cancel,
+            cancelled,
         });
         {
             let mut guard = streams().write().unwrap_or_else(|p| p.into_inner());
@@ -1282,13 +1324,17 @@ pub unsafe fn capi_stream_read(request_json: *const c_char) -> *mut c_char {
 
         let outcome = runtime().block_on(async move {
             let fut = async move {
-                if cancelled.load(Ordering::Acquire) {
-                    return Ok(None);
-                }
-                let mut guard = inner.lock().await;
                 let notified = cancel.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
+                if cancelled.load(Ordering::Acquire) {
+                    return Ok(None);
+                }
+                let mut guard = tokio::select! {
+                    biased;
+                    _ = &mut notified => return Ok(None),
+                    g = inner.lock() => g,
+                };
                 if cancelled.load(Ordering::Acquire) {
                     guard.take();
                     return Ok(None);
@@ -1468,13 +1514,38 @@ pub unsafe fn capi_ws_send(request_json: *const c_char) -> *mut c_char {
 
         let handle = get_ws(&ws_id)?;
         let sink = Arc::clone(&handle.sink);
+        let cancel = Arc::clone(&handle.cancel);
+        let cancelled = Arc::clone(&handle.cancelled);
         runtime().block_on(async move {
             let fut = async move {
-                let mut guard = sink.lock().await;
+                let notified = cancel.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if cancelled.load(Ordering::Acquire) {
+                    return Err(CoreError::runtime("[request] WebSocket closed"));
+                }
+                let mut guard = tokio::select! {
+                    biased;
+                    _ = &mut notified => {
+                        return Err(CoreError::runtime("[request] WebSocket closed"));
+                    }
+                    g = sink.lock() => g,
+                };
+                if cancelled.load(Ordering::Acquire) {
+                    guard.take();
+                    return Err(CoreError::runtime("[request] WebSocket closed"));
+                }
                 let ws = guard
                     .as_mut()
                     .ok_or_else(|| CoreError::runtime("[request] WebSocket closed"))?;
-                ws.send(msg).await.map_err(crate::net_err)
+                tokio::select! {
+                    biased;
+                    _ = &mut notified => {
+                        guard.take();
+                        Err(CoreError::runtime("[request] WebSocket closed"))
+                    }
+                    res = ws.send(msg) => res.map_err(crate::net_err),
+                }
             };
             tokio::time::timeout(send_timeout, fut)
                 .await
@@ -1502,13 +1573,17 @@ pub unsafe fn capi_ws_recv(request_json: *const c_char) -> *mut c_char {
 
         let outcome = runtime().block_on(async move {
             let fut = async move {
-                if cancelled.load(Ordering::Acquire) {
-                    return Ok(None);
-                }
-                let mut guard = stream.lock().await;
                 let notified = cancel.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
+                if cancelled.load(Ordering::Acquire) {
+                    return Ok(None);
+                }
+                let mut guard = tokio::select! {
+                    biased;
+                    _ = &mut notified => return Ok(None),
+                    g = stream.lock() => g,
+                };
                 if cancelled.load(Ordering::Acquire) {
                     guard.take();
                     return Ok(None);
@@ -1638,6 +1713,9 @@ pub unsafe fn capi_ws_close(request_json: *const c_char) -> *mut c_char {
         if let Some(handle) = removed {
             handle.cancelled.store(true, Ordering::Release);
             handle.cancel.notify_waiters();
+            if let Ok(mut sg) = handle.stream.try_lock() {
+                sg.take();
+            }
             let sink = Arc::clone(&handle.sink);
             runtime().block_on(async move {
                 if let Ok(mut guard) =
@@ -1902,6 +1980,106 @@ mod tests {
             let mut b = http2::client::Builder::new();
             crate::tcp_ech::apply_h2_fingerprint(&mut b, preset, Some(&raw_h2));
             let _h3b = crate::h3_transport::build_h3_session_builder(preset, Some(&q));
+        }
+    }
+
+    #[test]
+    fn test_ffi_multithreaded_session_registry_and_extract() {
+        let mut threads = Vec::new();
+        for tid in 0..8usize {
+            threads.push(std::thread::spawn(move || {
+                for i in 0..10usize {
+                    unsafe {
+                        let cfg = CString::new(json!({"impersonate": "chrome_149"}).to_string()).unwrap();
+                        let p = capi_create_session(cfg.as_ptr());
+                        let out: Value = serde_json::from_str(CStr::from_ptr(p).to_str().unwrap()).unwrap();
+                        capi_free_string(p);
+                        assert_eq!(out["ok"], true);
+                        let sid = out["session_id"].as_str().unwrap().to_string();
+
+                        let imp = CString::new(
+                            json!({"session_id": sid, "impersonate": "firefox_151"}).to_string(),
+                        )
+                        .unwrap();
+                        let p_imp = capi_set_impersonate(imp.as_ptr());
+                        let out_imp: Value =
+                            serde_json::from_str(CStr::from_ptr(p_imp).to_str().unwrap()).unwrap();
+                        capi_free_string(p_imp);
+                        assert_eq!(out_imp["ok"], true);
+
+                        let ex_req = CString::new(
+                            json!({"content": format!("id={tid}_{i}"), "regex": r"id=(\d+_\d+)"}).to_string(),
+                        )
+                        .unwrap();
+                        let p_ex = capi_extract(ex_req.as_ptr());
+                        let out_ex: Value =
+                            serde_json::from_str(CStr::from_ptr(p_ex).to_str().unwrap()).unwrap();
+                        capi_free_string(p_ex);
+                        assert_eq!(out_ex["ok"], true);
+                        assert_eq!(out_ex["result"], json!([format!("{tid}_{i}")]));
+
+                        let ds = CString::new(sid).unwrap();
+                        let p_ds = capi_destroy_session(ds.as_ptr());
+                        capi_free_string(p_ds);
+                    }
+                }
+            }));
+        }
+        for t in threads {
+            t.join().expect("ffi worker panicked");
+        }
+    }
+
+    #[test]
+    fn test_ffi_multithreaded_shared_session_cookies_and_impersonate() {
+        let sid = unsafe {
+            let cfg = CString::new(json!({"impersonate": "chrome_149"}).to_string()).unwrap();
+            let p = capi_create_session(cfg.as_ptr());
+            let out: Value = serde_json::from_str(CStr::from_ptr(p).to_str().unwrap()).unwrap();
+            capi_free_string(p);
+            assert_eq!(out["ok"], true);
+            out["session_id"].as_str().unwrap().to_string()
+        };
+        let mut threads = Vec::new();
+        for tid in 0..8usize {
+            let sid_c = sid.clone();
+            threads.push(std::thread::spawn(move || {
+                for i in 0..12usize {
+                    unsafe {
+                        let set_req = CString::new(
+                            json!({
+                                "session_id": sid_c,
+                                "cookies": [{
+                                    "name": format!("ck_{tid}_{i}"),
+                                    "value": format!("v_{i}"),
+                                    "domain": "example.com",
+                                    "path": "/"
+                                }]
+                            })
+                            .to_string(),
+                        )
+                        .unwrap();
+                        let ps = capi_set_cookies(set_req.as_ptr());
+                        let os: Value = serde_json::from_str(CStr::from_ptr(ps).to_str().unwrap()).unwrap();
+                        capi_free_string(ps);
+                        assert_eq!(os["ok"], true);
+
+                        let get_req = CString::new(json!({"session_id": sid_c}).to_string()).unwrap();
+                        let pg = capi_get_cookies(get_req.as_ptr());
+                        let og: Value = serde_json::from_str(CStr::from_ptr(pg).to_str().unwrap()).unwrap();
+                        capi_free_string(pg);
+                        assert_eq!(og["ok"], true);
+                    }
+                }
+            }));
+        }
+        for t in threads {
+            t.join().expect("cookie worker panicked");
+        }
+        unsafe {
+            let ds = CString::new(sid).unwrap();
+            let p_ds = capi_destroy_session(ds.as_ptr());
+            capi_free_string(p_ds);
         }
     }
 }
