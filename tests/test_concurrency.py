@@ -322,9 +322,11 @@ def test_stream_cross_thread_close_no_deadlock(local_server: str) -> None:
     sess = Session()
     try:
         resp = sess.get(f"{local_server}/slow_stream", stream=True, timeout=15.0)
-        it = resp.iter_content(chunk_size=1024)
+        # chunk_size=None yields chunks as they arrive instead of buffering to 1024B/EOF.
+        it = resp.iter_content(chunk_size=None)
         first = next(it)
         assert b"chunk-0" in first
+        assert b"chunk-1" not in first
 
         reader_done = threading.Event()
         reader_err: List[BaseException] = []
