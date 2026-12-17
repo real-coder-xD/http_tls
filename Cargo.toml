@@ -58,6 +58,9 @@ zstd = "0.14"
 dom_query = "0.29"
 regex = "1"
 serde_json = "1"
+# hickory-proto 0.26.4 enables `once_cell/critical-section` without `critical-section/std`,
+# leaving `_critical_section_1_0_{acquire,release}` undefined at link time on Linux/macOS.
+critical-section = { version = "1", features = ["std"] }
 
 [profile.release]
 opt-level = 3
