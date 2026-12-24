@@ -980,14 +980,24 @@ impl BoringQuicClientConfig {
                 }
             }
 
-            // Signature algorithms matching Chrome / Firefox / Safari
+            // Signature algorithms matching Chrome (150+ adds ML-DSA 44/65/87) / Firefox / Safari
+            let chrome_ver = crate::presets::chrome_major_version(preset);
             let sigalgs = if is_safari {
                 "ecdsa_secp256r1_sha256:rsa_pss_rsae_sha256:rsa_pkcs1_sha256:ecdsa_secp384r1_sha384:rsa_pss_rsae_sha384:rsa_pss_rsae_sha512:rsa_pkcs1_sha384:rsa_pkcs1_sha512"
+            } else if chrome_ver.is_some_and(|v| v >= 150) {
+                crate::presets::CHROME_150_PLUS_SIGALGS
             } else {
                 "ecdsa_secp256r1_sha256:rsa_pss_rsae_sha256:rsa_pkcs1_sha256:ecdsa_secp384r1_sha384:rsa_pss_rsae_sha384:rsa_pkcs1_sha384:rsa_pss_rsae_sha512:rsa_pkcs1_sha512"
             };
             if let Ok(c_sig) = CString::new(sigalgs) {
                 ffi::SSL_CTX_set1_sigalgs_list(ctx, c_sig.as_ptr());
+            }
+            if chrome_ver.is_some_and(|v| v >= 152) {
+                ffi::SSL_CTX_set_grease_sigalgs_enabled(ctx, 1);
+                let ta = crate::presets::chrome_sorted_trust_anchors();
+                if ffi::SSL_CTX_set1_requested_trust_anchors(ctx, ta.as_ptr(), ta.len()) != 1 {
+                    ffi::ERR_clear_error();
+                }
             }
 
             // RFC 8879 Certificate Compression (extension 27)

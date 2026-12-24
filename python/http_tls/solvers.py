@@ -539,6 +539,8 @@ def infer_impersonate_from_user_agent(ua: str) -> Optional[str]:
             return "safari_ipad_26_2" if (maj >= 26 and minor >= 2) else ("safari_ipad_26" if maj >= 26 else "safari_ipad_18")
         if is_ios:
             return "safari_ios_26_2" if (maj >= 26 and minor >= 2) else ("safari_ios_26" if maj >= 26 else "safari_ios_18_1_1")
+        if maj >= 27:
+            return "safari_27_3"
         if maj >= 26:
             if minor >= 4:
                 return "safari_26_4"

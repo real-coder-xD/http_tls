@@ -1,6 +1,6 @@
 [package]
 name = "http_tls"
-version = "1.4.8"
+version = "1.4.9"
 edition = "2021"
 description = "Rust native BoringSSL TLS & HTTP/2 browser-impersonating core for http_tls"
 license = "MIT"
@@ -19,8 +19,9 @@ ffi = []
 pyo3 = { version = "0.23", features = ["abi3-py38"], optional = true }
 pyo3-async-runtimes = { version = "0.23", features = ["tokio-runtime"], optional = true }
 tokio = { version = "1.48", features = ["rt-multi-thread", "sync", "time", "net", "io-util"] }
-wreq = { version = "0.16.4", features = [
+wreq = { version = "0.16.1", features = [
     "webpki-roots",
+    "chromium-roots",
     "tokio-rt",
     "hickory-dns",
     "cookies",
@@ -36,7 +37,8 @@ wreq = { version = "0.16.4", features = [
     "ws",
     "charset"
 ] }
-wreq-util = { version = "0.2.1", features = ["emulation", "emulation-compression"] }
+wreq-util = { version = "0.2.1", features = ["emulation", "emulation-compression", "emulation-chromium-pki"] }
+chromium-roots = "0.1.1"
 futures-util = "0.3"
 bytes = "1"
 encoding_rs = "0.8"
@@ -67,3 +69,12 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = true
+
+[patch.crates-io]
+wreq-util = { git = "https://github.com/0x676e67/wreq-util", rev = "841010733d62ca064b256518385d93e44e4f1ade" }
+wreq = { git = "https://github.com/0x676e67/wreq", rev = "b4114057bd7d5e0c1880ceab545bf726471de130" }
+btls = { git = "https://github.com/0x676e67/btls", rev = "8879c026b548c25441f83ff58b39d7e22ba1b5b1" }
+btls-sys = { git = "https://github.com/0x676e67/btls", rev = "8879c026b548c25441f83ff58b39d7e22ba1b5b1" }
+tokio-btls = { git = "https://github.com/0x676e67/btls", rev = "8879c026b548c25441f83ff58b39d7e22ba1b5b1" }
+http2 = { git = "https://github.com/0x676e67/http2", rev = "3219d38910c22105ea7fc5464696f26589432e9c" }
+netty = { git = "https://github.com/0x676e67/netty", rev = "314db585d85e7ea9c15535f458e7324b800fc702" }

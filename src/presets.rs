@@ -74,6 +74,30 @@ fn first_number(s: &str) -> Option<u32> {
     }
 }
 
+pub(crate) fn chrome_major_version(preset: &str) -> Option<u32> {
+    let lower = preset.trim().to_ascii_lowercase().replace('-', "_");
+    if lower.starts_with("chrome") {
+        first_number(&lower)
+    } else {
+        None
+    }
+}
+
+/// Encodes Chromium PKI Trust Anchor IDs sorted lexicographically (Chrome 154+ / 159 wire format).
+pub(crate) fn chrome_sorted_trust_anchors() -> Vec<u8> {
+    let mut ids = chromium_roots::trust_anchor_ids();
+    ids.sort_unstable();
+    let total: usize = ids.iter().map(|id| 1 + id.len()).sum();
+    let mut out = Vec::with_capacity(total);
+    for id in ids {
+        out.push(id.len() as u8);
+        out.extend_from_slice(id);
+    }
+    out
+}
+
+pub(crate) const CHROME_150_PLUS_SIGALGS: &str = "mldsa44:mldsa65:mldsa87:ecdsa_secp256r1_sha256:rsa_pss_rsae_sha256:rsa_pkcs1_sha256:ecdsa_secp384r1_sha384:rsa_pss_rsae_sha384:rsa_pkcs1_sha384:rsa_pss_rsae_sha512:rsa_pkcs1_sha512";
+
 pub(crate) fn platform_from_name(lower: &str) -> Platform {
     if lower.contains("android") {
         Platform::Android
@@ -191,9 +215,15 @@ pub(crate) fn resolve_emulation(preset: &str) -> ResolvedEmulation {
             146 => Profile::Chrome146,
             147 => Profile::Chrome147,
             148 => Profile::Chrome148,
-            _ => Profile::Chrome149,
+            149 => Profile::Chrome149,
+            150 => Profile::Chrome150,
+            151 => Profile::Chrome151,
+            152 => Profile::Chrome152,
+            153 => Profile::Chrome153,
+            154..=156 => Profile::Chrome154,
+            _ => Profile::Chrome157,
         };
-        let (ua_ov, ch_ov) = if ver > 149 {
+        let (ua_ov, ch_ov) = if ver > 149 && !matches!(ver, 150 | 151 | 152 | 153 | 154 | 157) {
             let ua = match platform {
                 Platform::MacOS => format!("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{ver}.0.0.0 Safari/537.36"),
                 Platform::Linux => format!("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{ver}.0.0.0 Safari/537.36"),
@@ -283,10 +313,14 @@ pub(crate) fn resolve_emulation(preset: &str) -> ResolvedEmulation {
                 148 => Profile::Firefox148,
                 149 => Profile::Firefox149,
                 150 => Profile::Firefox150,
-                _ => Profile::Firefox151,
+                151 => Profile::Firefox151,
+                152..=153 => Profile::Firefox152,
+                154 => Profile::Firefox154,
+                155..=161 => Profile::Firefox155,
+                _ => Profile::Firefox162,
             }
         };
-        let ua_ov = if !lower.starts_with("tor") && ver > 151 {
+        let ua_ov = if !lower.starts_with("tor") && ver > 151 && !matches!(ver, 152 | 154 | 155 | 162) {
             Some(match platform {
                 Platform::MacOS => format!("Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:{ver}.0) Gecko/20100101 Firefox/{ver}.0"),
                 Platform::Linux => format!("Mozilla/5.0 (X11; Linux x86_64; rv:{ver}.0) Gecko/20100101 Firefox/{ver}.0"),
@@ -342,6 +376,7 @@ pub(crate) fn resolve_emulation(preset: &str) -> ResolvedEmulation {
             (_, _, s) if s.starts_with("263") => Profile::Safari26_3,
             (_, _, s) if s.starts_with("264") => Profile::Safari26_4,
             (_, _, s) if s.starts_with("26") => Profile::Safari26,
+            (_, _, s) if s.starts_with("273") => Profile::Safari27_3,
             _ => Profile::Safari26_4,
         };
         return ResolvedEmulation {
@@ -544,6 +579,7 @@ pub(crate) fn default_h3_browser_headers(
 pub fn supported_presets() -> Vec<&'static str> {
     vec![
         // Verified native BoringSSL + HTTP/2 profiles from wreq-util (zero header extrapolation)
+        "chrome_157", "chrome_157_macos", "chrome_154", "chrome_153", "chrome_152", "chrome_151", "chrome_150",
         "chrome_149", "chrome_149_macos", "chrome_148", "chrome_147", "chrome_146", "chrome_145",
         "chrome_144", "chrome_143", "chrome_142", "chrome_141", "chrome_140", "chrome_139",
         "chrome_138", "chrome_137", "chrome_136", "chrome_135", "chrome_134", "chrome_133",
@@ -553,13 +589,14 @@ pub fn supported_presets() -> Vec<&'static str> {
         "edge_148", "edge_147", "edge_146", "edge_145", "edge_144", "edge_143", "edge_142",
         "edge_141", "edge_140", "edge_139", "edge_138", "edge_137", "edge_136", "edge_135",
         "edge_134", "edge_131", "edge_127", "edge_122", "edge_101",
-        "safari_26_4", "safari_26_3", "safari_26_2", "safari_26_1", "safari_26",
+        "safari_27_3", "safari_26_4", "safari_26_3", "safari_26_2", "safari_26_1", "safari_26",
         "safari_ios_26_2", "safari_ios_26", "safari_ipad_26_2", "safari_ipad_26",
         "safari_18_5", "safari_18_3_1", "safari_18_3", "safari_18_2", "safari_18",
         "safari_ios_18_1_1", "safari_ipad_18",
         "safari_17_6", "safari_17_5", "safari_17_4_1", "safari_17_2_1", "safari_17_0",
         "safari_ios_17_4_1", "safari_ios_17_2",
         "safari_16_5", "safari_ios_16_5", "safari_16", "safari_15_6_1", "safari_15_5", "safari_15_3",
+        "firefox_162", "firefox_155", "firefox_154", "firefox_152",
         "firefox_151", "firefox_150", "firefox_149", "firefox_148", "firefox_147", "firefox_146",
         "firefox_145", "firefox_144", "firefox_143", "firefox_142", "firefox_139", "firefox_136",
         "firefox_private_136", "firefox_135", "firefox_private_135", "firefox_android_135",
@@ -608,14 +645,18 @@ mod tests {
         assert!(ch.contains("\"Chromium\";v=\"152\""));
         assert!(ch.contains("\"Google Chrome\";v=\"152\""));
         assert!(ch.contains("Not"));
+        assert!(is_verified_preset("chrome_157"));
         assert!(is_verified_preset("chrome_149"));
         assert!(is_verified_preset("chrome_148_linux"));
         assert!(is_verified_preset("firefox_151"));
+        assert!(is_verified_preset("firefox_162"));
         assert!(is_verified_preset("safari_26_4"));
-        assert!(!is_verified_preset("chrome_160"));
+        assert!(is_verified_preset("safari_27_3"));
+        assert!(!is_verified_preset("chrome_165"));
         assert!(!is_verified_preset("unknown_browser_xyz"));
         assert_eq!(first_number("chrome_131_win10"), Some(131));
         assert!(supported_presets().len() >= 100);
+        assert!(!chrome_sorted_trust_anchors().is_empty());
         let edge_mac = resolve_emulation("edge_160_macos");
         assert!(edge_mac.ua_override.unwrap().contains("Macintosh"));
         let ff_linux = resolve_emulation("firefox_160_linux");

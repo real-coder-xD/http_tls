@@ -2049,6 +2049,80 @@ def test_chrome_fetch_mode_wire_headers_none_removal_and_dynamic_ua(http_server)
     asyncio.run(_run_async())
 
 
+def test_chrome_159_tcp_client_hello_ja4_trust_anchors_and_mldsa():
+    """Verify TCP H2 ClientHello for Chrome 152+/159 emits 0xca34 trust_anchors + ML-DSA + GREASE sigalg."""
+    grease = {
+        0x0A0A, 0x1A1A, 0x2A2A, 0x3A3A, 0x4A4A, 0x5A5A, 0x6A6A, 0x7A7A,
+        0x8A8A, 0x9A9A, 0xAAAA, 0xBABA, 0xCACA, 0xDADA, 0xEAEA, 0xFAFA,
+    }
+
+    def _capture_ja4(preset: str):
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        port = srv.getsockname()[1]
+        captured: list[bytes] = []
+
+        def _accept() -> None:
+            conn, _ = srv.accept()
+            conn.settimeout(2.0)
+            try:
+                captured.append(conn.recv(16384))
+            finally:
+                conn.close()
+                srv.close()
+
+        t = threading.Thread(target=_accept, daemon=True)
+        t.start()
+        try:
+            with Session(impersonate=preset, verify=False, timeout=2.0) as s:
+                s.get(f"https://127.0.0.1:{port}/")
+        except Exception as exc:
+            logger.debug("Expected TLS capture disconnect for %s: %s", preset, exc)
+        t.join(timeout=3.0)
+        assert captured, f"No ClientHello received for {preset}"
+        data = captured[0]
+        assert data[0] == 22 and data[5] == 1
+        pos = 43
+        pos += 1 + data[pos]
+        cs_len = struct.unpack("!H", data[pos : pos + 2])[0]
+        pos += 2
+        ciphers = [struct.unpack("!H", data[pos + i : pos + i + 2])[0] for i in range(0, cs_len, 2)]
+        pos += cs_len
+        pos += 1 + data[pos]
+        ext_len = struct.unpack("!H", data[pos : pos + 2])[0]
+        pos += 2
+        end = min(len(data), pos + ext_len)
+        exts: dict[int, bytes] = {}
+        while pos + 4 <= end:
+            et, el = struct.unpack("!HH", data[pos : pos + 4])
+            exts[et] = data[pos + 4 : pos + 4 + el]
+            pos += 4 + el
+        ng_ciphers = [c for c in ciphers if c not in grease]
+        ng_exts = [e for e in exts if e not in grease]
+        sb = exts[0x000D]
+        slen = struct.unpack("!H", sb[:2])[0]
+        sig_raw = [struct.unpack("!H", sb[2 + i : 4 + i])[0] for i in range(0, slen, 2)]
+        sig_ng = [sv for sv in sig_raw if sv not in grease]
+        ja4_b = hashlib.sha256(",".join(f"{c:04x}" for c in sorted(ng_ciphers)).encode()).hexdigest()[:12]
+        exts_c = sorted(e for e in ng_exts if e not in (0x0000, 0x0010))
+        ja4_c = hashlib.sha256(
+            (",".join(f"{e:04x}" for e in exts_c) + "_" + ",".join(f"{sv:04x}" for sv in sig_ng)).encode()
+        ).hexdigest()[:12]
+        return f"t13i{len(ng_ciphers):02d}{len(ng_exts):02d}h2_{ja4_b}_{ja4_c}", exts, sig_raw
+
+    ja4_159, exts_159, sigs_159 = _capture_ja4("chrome_159")
+    assert ja4_159 == "t13i1516h2_8daaf6152771_cb7bf5808d99"
+    assert 0xCA34 in exts_159 and len(exts_159[0xCA34]) > 2
+    assert sigs_159[0] in grease
+    assert sigs_159[1:4] == [0x0904, 0x0905, 0x0906]
+
+    ja4_149, exts_149, _ = _capture_ja4("chrome_149")
+    assert ja4_149 == "t13i1515h2_8daaf6152771_d8a2da3f94cd"
+    assert 0xCA34 not in exts_149
+
+
+
 
 
 

@@ -116,17 +116,20 @@ def test_verified_native_default_and_preset_audit():
 
     presets = supported_presets()
     assert len(presets) >= 100
+    assert "chrome_157" in presets
     assert "chrome_149" in presets
+    assert "safari_27_3" in presets
     assert "safari_26_4" in presets
+    assert "firefox_162" in presets
     assert "firefox_151" in presets
     assert "edge_148" in presets
     # No extrapolated future versions advertised in supported_presets(), STABLE_PRESETS, or BrowserType
-    assert "chrome_152" not in presets
+    assert "chrome_165" not in presets
     assert "safari_27" not in presets
     assert all(is_verified_preset(p) for p in presets)
     assert all(is_verified_preset(p) for p in STABLE_PRESETS)
     assert all(is_verified_preset(b.value) for b in BrowserType)
-    assert is_verified_preset("chrome_152") is False
+    assert is_verified_preset("chrome_165") is False
     assert is_verified_preset("safari_27") is False
 
 

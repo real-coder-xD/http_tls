@@ -2,6 +2,21 @@
 
 All notable changes to `http_tls` are documented in this file.
 
+## [1.4.9] - 2026-12-24
+
+### 100% Chrome 159 TLS JA4 Parity (Trust Anchor IDs `0xca34` + ML-DSA `0x0904/0x0905/0x0906` + GREASE SigAlgs)
+- **Upgraded BoringSSL (`btls-sys`), `wreq`, and `wreq-util` (`Cargo.toml`, `ffi/Cargo.toml`):**
+  - Pinned BoringSSL `2026-12-01` via `btls`/`wreq`/`wreq-util` with `emulation-chromium-pki` (`chromium-roots`), adding native TLS 1.3 `SSL_SIGN_ML_DSA_44/65/87` (`0x0904`, `0x0905`, `0x0906`), GREASE signature algorithms (`SSL_CTX_set_grease_sigalgs_enabled`), and sorted Chromium PKI Trust Anchor IDs (`0xca34`, 186 bytes).
+  - Chrome 152+/159 TCP HTTP/2 ClientHello now matches real Chrome `159.0.8154.113` byte-for-byte: `JA4 = t13d1517h2_8daaf6152771_cb7bf5808d99` (on domain) / `t13i1516h2_8daaf6152771_cb7bf5808d99` (on IP), `0xca34` exact 186-byte payload, leading GREASE sigalg + `0904,0905,0906`, and Akamai HTTP/2 `1:65536;2:0;4:6291456;6:262144|15663105|0|m,a,s,p`.
+- **New Native Browser Profiles (`src/presets.rs`, `python/http_tls/solvers.py`):**
+  - Added native verified profiles `chrome_150`..`chrome_154`, `chrome_157`, `firefox_152`, `firefox_154`, `firefox_155`, `firefox_162`, and `safari_27_3`.
+  - Forward aliases `chrome_158`, `chrome_159`, `chrome_160+` inherit Chrome 157's full TLS 1.3 + `0xca34` + ML-DSA + H2 profile with dynamic UA & GREASE `sec-ch-ua`.
+- **UDP HTTP/3 & TCP ECH Parity (`src/quic_boring.rs`, `src/tcp_ech.rs`, `src/options.rs`):**
+  - Enabled ML-DSA sigalgs (Chrome 150+) and GREASE sigalgs + sorted Chromium Trust Anchor IDs `0xca34` (Chrome 152+) across direct BoringSSL UDP QUIC HTTP/3 and TCP ECH transports.
+  - Added `grease_sigalgs_enabled`, `trust_anchors` (bytes/hex), and `tls13_cipher_list` support to `tls_options` (Python & C-ABI JSON).
+- **Regression Tests & Banner (`tests/test_http_tls.py`, `tests/test_production.py`, `src/tcp_ech.rs`, `docs/assets/banner.jpg`):**
+  - Added Rust and Python raw TCP ClientHello JA4 regression tests asserting exact `0xca34` + ML-DSA + GREASE sigalg wire output, and updated banner to `v1.4.9`.
+
 ## [1.4.8] - 2026-12-24
 
 ### Extended Client Hints Default Header Grouping

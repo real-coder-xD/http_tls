@@ -13,11 +13,11 @@ use std::str::FromStr;
 use std::time::Duration;
 use wreq::header::OrigHeaderMap;
 use wreq::http2::{
-    Http2Options, Priorities, Priority, PseudoId, PseudoOrder, SettingId, SettingsOrder,
-    StreamDependency, StreamId,
+    HeadersDependency, HeadersPriority, Http2Options, Priorities, Priority, PseudoId, PseudoOrder,
+    SettingId, SettingsOrder, StreamDependency, StreamId,
 };
 use wreq::tls::compress::CertificateCompressor;
-use wreq::tls::{AlpnProtocol, AlpsProtocol, ExtensionType, TlsOptions, TlsVersion};
+use wreq::tls::{AlpnProtocol, AlpsProtocol, EchGrease, ExtensionType, Tls13Cipher, TlsOptions, TlsVersion};
 use wreq_util::emulate::compress::{BrotliCompressor, ZlibCompressor, ZstdCompressor};
 
 /// Pure-Rust mirror of custom HTTP/2 fingerprint settings so both `wreq` and the
@@ -157,6 +157,44 @@ fn json_str_list(v: &Value, field: &str) -> CoreResult<Vec<String>> {
     Ok(out)
 }
 
+fn parse_tls13_ciphers(s: &str) -> CoreResult<Vec<Tls13Cipher>> {
+    let mut out = Vec::new();
+    for part in s.split([':', ',']).map(str::trim).filter(|p| !p.is_empty()) {
+        match part.to_ascii_uppercase().as_str() {
+            "TLS_AES_128_GCM_SHA256" | "AES_128_GCM_SHA256" => {
+                out.push(Tls13Cipher::AES_128_GCM_SHA256)
+            }
+            "TLS_AES_256_GCM_SHA384" | "AES_256_GCM_SHA384" => {
+                out.push(Tls13Cipher::AES_256_GCM_SHA384)
+            }
+            "TLS_CHACHA20_POLY1305_SHA256" | "CHACHA20_POLY1305_SHA256" => {
+                out.push(Tls13Cipher::CHACHA20_POLY1305_SHA256)
+            }
+            other => {
+                return Err(CoreError::value(format!(
+                    "Unsupported TLS 1.3 cipher '{other}'"
+                )))
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn decode_hex_bytes(s: &str, field: &str) -> CoreResult<Vec<u8>> {
+    let clean: String = s.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    let hex = clean.strip_prefix("0x").or_else(|| clean.strip_prefix("0X")).unwrap_or(&clean);
+    if !hex.len().is_multiple_of(2) {
+        return Err(CoreError::value(format!("'{field}' hex string must have even length")));
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    for i in (0..hex.len()).step_by(2) {
+        let byte = u8::from_str_radix(&hex[i..i + 2], 16)
+            .map_err(|_| CoreError::value(format!("'{field}' contains invalid hex characters")))?;
+        out.push(byte);
+    }
+    Ok(out)
+}
+
 #[allow(dead_code)]
 pub(crate) fn parse_tls_options_json(v: &Value) -> CoreResult<TlsOptions> {
     let obj = v
@@ -193,11 +231,18 @@ pub(crate) fn parse_tls_options_json(v: &Value) -> CoreResult<TlsOptions> {
     if let Some(x) = obj.get("grease_enabled").and_then(Value::as_bool) {
         b = b.grease_enabled(x);
     }
+    if let Some(x) = obj.get("grease_sigalgs_enabled").and_then(Value::as_bool) {
+        b = b.grease_sigalgs_enabled(x);
+    }
     if let Some(x) = obj.get("permute_extensions").and_then(Value::as_bool) {
         b = b.permute_extensions(x);
     }
     if let Some(x) = obj.get("enable_ech_grease").and_then(Value::as_bool) {
-        b = b.enable_ech_grease(x);
+        b = b.ech_grease(x.then_some(EchGrease::Default));
+    }
+    if let Some(hex_s) = obj.get("trust_anchors").and_then(Value::as_str) {
+        let bytes = decode_hex_bytes(hex_s, "trust_anchors")?;
+        b = b.trust_anchors(bytes);
     }
     if let Some(x) = obj.get("enable_ocsp_stapling").and_then(Value::as_bool) {
         b = b.enable_ocsp_stapling(x);
@@ -214,9 +259,10 @@ pub(crate) fn parse_tls_options_json(v: &Value) -> CoreResult<TlsOptions> {
     if let Some(x) = obj.get("pre_shared_key").and_then(Value::as_bool) {
         b = b.pre_shared_key(x);
     }
-    if let Some(x) = obj.get("preserve_tls13_cipher_list").and_then(Value::as_bool) {
-        b = b.preserve_tls13_cipher_list(x);
+    if let Some(s) = obj.get("tls13_cipher_list").and_then(Value::as_str) {
+        b = b.tls13_cipher_list(parse_tls13_ciphers(s)?);
     }
+    let _ = obj.get("preserve_tls13_cipher_list");
     if let Some(alps) = obj.get("alps_protocols").filter(|v| !v.is_null()) {
         let mut protos = Vec::new();
         for p in json_str_list(alps, "alps_protocols")? {
@@ -248,12 +294,8 @@ pub(crate) fn parse_tls_options_json(v: &Value) -> CoreResult<TlsOptions> {
     if let Some(x) = obj.get("renegotiation").and_then(Value::as_bool) {
         b = b.renegotiation(x);
     }
-    if let Some(x) = obj.get("aes_hw_override").and_then(Value::as_bool) {
-        b = b.aes_hw_override(x);
-    }
-    if let Some(x) = obj.get("random_aes_hw_override").and_then(Value::as_bool) {
-        b = b.random_aes_hw_override(x);
-    }
+    let _ = obj.get("aes_hw_override");
+    let _ = obj.get("random_aes_hw_override");
     if let Some(cc) = obj.get("certificate_compressors").filter(|v| !v.is_null()) {
         let mut comps: Vec<&'static dyn CertificateCompressor> = Vec::new();
         for c in json_str_list(cc, "certificate_compressors")? {
@@ -450,7 +492,12 @@ pub(crate) fn parse_http2_options_json(v: &Value) -> CoreResult<(Http2Options, R
                 .ok_or_else(|| CoreError::value("headers_stream_dependency.exclusive must be a boolean"))?,
             None => true,
         };
-        b = b.headers_stream_dependency(StreamDependency::new(StreamId::from(dep_id), weight, exclusive));
+        let hdep = if dep_id == 0 {
+            HeadersDependency::Root
+        } else {
+            HeadersDependency::Declared(StreamId::from(dep_id).into())
+        };
+        b = b.headers_priority(HeadersPriority::new(hdep, weight, exclusive));
         raw.headers_stream_dependency = Some((dep_id, weight, exclusive));
     }
     if let Some(prios_val) = obj.get("priorities").filter(|v| !v.is_null()) {
@@ -859,11 +906,24 @@ pub(crate) fn parse_tls_options(d: &Bound<'_, PyDict>) -> PyResult<TlsOptions> {
     if let Some(v) = py_get_non_none(d, "grease_enabled")? {
         b = b.grease_enabled(v.extract::<bool>()?);
     }
+    if let Some(v) = py_get_non_none(d, "grease_sigalgs_enabled")? {
+        b = b.grease_sigalgs_enabled(v.extract::<bool>()?);
+    }
     if let Some(v) = py_get_non_none(d, "permute_extensions")? {
         b = b.permute_extensions(v.extract::<bool>()?);
     }
     if let Some(v) = py_get_non_none(d, "enable_ech_grease")? {
-        b = b.enable_ech_grease(v.extract::<bool>()?);
+        let enabled = v.extract::<bool>()?;
+        b = b.ech_grease(enabled.then_some(EchGrease::Default));
+    }
+    if let Some(v) = py_get_non_none(d, "trust_anchors")? {
+        if let Ok(raw) = v.extract::<Vec<u8>>() {
+            b = b.trust_anchors(raw);
+        } else {
+            let hex_s = v.extract::<String>()?;
+            let bytes = decode_hex_bytes(&hex_s, "trust_anchors")?;
+            b = b.trust_anchors(bytes);
+        }
     }
     if let Some(v) = py_get_non_none(d, "enable_ocsp_stapling")? {
         b = b.enable_ocsp_stapling(v.extract::<bool>()?);
@@ -880,9 +940,12 @@ pub(crate) fn parse_tls_options(d: &Bound<'_, PyDict>) -> PyResult<TlsOptions> {
     if let Some(v) = py_get_non_none(d, "pre_shared_key")? {
         b = b.pre_shared_key(v.extract::<bool>()?);
     }
-    if let Some(v) = py_get_non_none(d, "preserve_tls13_cipher_list")? {
-        b = b.preserve_tls13_cipher_list(v.extract::<bool>()?);
+    if let Some(v) = py_get_non_none(d, "tls13_cipher_list")? {
+        let s = v.extract::<String>()?;
+        let ciphers = parse_tls13_ciphers(&s)?;
+        b = b.tls13_cipher_list(ciphers);
     }
+    let _ = py_get_non_none(d, "preserve_tls13_cipher_list")?;
     if let Some(v) = py_get_non_none(d, "alps_protocols")? {
         let items: Vec<String> = v.extract()?;
         let mut protos = Vec::with_capacity(items.len());
@@ -911,12 +974,8 @@ pub(crate) fn parse_tls_options(d: &Bound<'_, PyDict>) -> PyResult<TlsOptions> {
     if let Some(v) = py_get_non_none(d, "renegotiation")? {
         b = b.renegotiation(v.extract::<bool>()?);
     }
-    if let Some(v) = py_get_non_none(d, "aes_hw_override")? {
-        b = b.aes_hw_override(v.extract::<bool>()?);
-    }
-    if let Some(v) = py_get_non_none(d, "random_aes_hw_override")? {
-        b = b.random_aes_hw_override(v.extract::<bool>()?);
-    }
+    let _ = py_get_non_none(d, "aes_hw_override")?;
+    let _ = py_get_non_none(d, "random_aes_hw_override")?;
     if let Some(v) = py_get_non_none(d, "certificate_compressors")? {
         let items: Vec<String> = v.extract()?;
         let mut comps: Vec<&'static dyn CertificateCompressor> = Vec::with_capacity(items.len());
@@ -953,7 +1012,7 @@ fn parse_pseudo_id(name: &str) -> PyResult<PseudoId> {
 }
 
 #[cfg(feature = "python")]
-fn parse_stream_dependency(v: &Bound<'_, PyAny>) -> PyResult<(StreamDependency, (u32, u8, bool))> {
+fn parse_stream_dependency(v: &Bound<'_, PyAny>) -> PyResult<(HeadersPriority, (u32, u8, bool))> {
     let (dep_id, weight, exclusive) = if let Ok(d) = v.downcast::<PyDict>() {
         let dep_id: u32 = py_get_non_none(d, "stream_id")?
             .or(py_get_non_none(d, "dependency_id")?)
@@ -977,8 +1036,13 @@ fn parse_stream_dependency(v: &Bound<'_, PyAny>) -> PyResult<(StreamDependency, 
             "http2_options.headers_stream_dependency stream_id must be a 31-bit integer (0..=2147483647)",
         ));
     }
+    let hdep = if dep_id == 0 {
+        HeadersDependency::Root
+    } else {
+        HeadersDependency::Declared(StreamId::from(dep_id).into())
+    };
     Ok((
-        StreamDependency::new(StreamId::from(dep_id), weight, exclusive),
+        HeadersPriority::new(hdep, weight, exclusive),
         (dep_id, weight, exclusive),
     ))
 }
@@ -1099,8 +1163,8 @@ pub(crate) fn parse_http2_options(
         raw.headers_pseudo_order = Some(raw_ids);
     }
     if let Some(v) = py_get_non_none(d, "headers_stream_dependency")? {
-        let (dep, raw_dep) = parse_stream_dependency(&v)?;
-        b = b.headers_stream_dependency(dep);
+        let (prio, raw_dep) = parse_stream_dependency(&v)?;
+        b = b.headers_priority(prio);
         raw.headers_stream_dependency = Some(raw_dep);
     }
     if let Some(v) = py_get_non_none(d, "priorities")? {

@@ -148,6 +148,7 @@ pub(crate) fn apply_h2_fingerprint(
     preset: &str,
     custom: Option<&RawHttp2Config>,
 ) {
+    use http2::ext::{HeadersDependency, HeadersPriority};
     use http2::frame::{
         Priorities, Priority, PseudoId, PseudoOrder, SettingId, SettingsOrder, StreamDependency,
         StreamId,
@@ -323,11 +324,13 @@ pub(crate) fn apply_h2_fingerprint(
             }
         }
         if let Some((dep_id, weight, exclusive)) = cfg.headers_stream_dependency {
-            b.headers_stream_dependency(StreamDependency::new(
-                StreamId::from(dep_id & 0x7fff_ffff),
-                weight,
-                exclusive,
-            ));
+            let masked = dep_id & 0x7fff_ffff;
+            let hdep = if masked == 0 {
+                HeadersDependency::Root
+            } else {
+                HeadersDependency::Declared(StreamId::from(masked).into())
+            };
+            b.headers_priority(HeadersPriority::new(hdep, weight, exclusive));
         }
         if let Some(ref prios) = cfg.priorities {
             let mut pb = Priorities::builder();
@@ -721,9 +724,21 @@ fn build_boring_tcp_ctx(
         ffi::SSL_CTX_set_session_cache_mode(raw_ctx, SSL_SESS_CACHE_CLIENT);
         ffi::SSL_CTX_sess_set_new_cb(raw_ctx, Some(tcp_new_session_cb));
 
-        let sigalgs = "ecdsa_secp256r1_sha256:rsa_pss_rsae_sha256:rsa_pkcs1_sha256:ecdsa_secp384r1_sha384:rsa_pss_rsae_sha384:rsa_pkcs1_sha384:rsa_pss_rsae_sha512:rsa_pkcs1_sha512";
+        let chrome_ver = crate::presets::chrome_major_version(preset);
+        let sigalgs = if chrome_ver.is_some_and(|v| v >= 150) {
+            crate::presets::CHROME_150_PLUS_SIGALGS
+        } else {
+            "ecdsa_secp256r1_sha256:rsa_pss_rsae_sha256:rsa_pkcs1_sha256:ecdsa_secp384r1_sha384:rsa_pss_rsae_sha384:rsa_pkcs1_sha384:rsa_pss_rsae_sha512:rsa_pkcs1_sha512"
+        };
         if let Ok(c_sig) = CString::new(sigalgs) {
             ffi::SSL_CTX_set1_sigalgs_list(raw_ctx, c_sig.as_ptr());
+        }
+        if chrome_ver.is_some_and(|v| v >= 152) {
+            ffi::SSL_CTX_set_grease_sigalgs_enabled(raw_ctx, 1);
+            let ta = crate::presets::chrome_sorted_trust_anchors();
+            if ffi::SSL_CTX_set1_requested_trust_anchors(raw_ctx, ta.as_ptr(), ta.len()) != 1 {
+                ffi::ERR_clear_error();
+            }
         }
 
         if is_safari {
@@ -865,7 +880,7 @@ async fn open_tcp_ech_single_hop(
         }
         if chrome_alps {
             ssl.set_alps_use_new_codepoint(true);
-            let _ = ssl.add_application_settings(b"h2");
+            let _ = ssl.add_application_settings(b"h2", None);
         }
 
         unsafe {
@@ -1394,4 +1409,93 @@ pub async fn execute_tcp_ech_stream(
     tokio::time::timeout(total_timeout, open_fut)
         .await
         .map_err(|_| "[timeout] TCP ECH stream timed out".to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_client_hello_exts(ch: &[u8]) -> Vec<(u16, Vec<u8>)> {
+        let mut out = Vec::new();
+        if ch.len() < 43 || ch[0] != 22 || ch[5] != 1 {
+            return out;
+        }
+        let mut pos = 43;
+        let sid_len = ch[pos] as usize;
+        pos += 1 + sid_len;
+        if pos + 2 > ch.len() {
+            return out;
+        }
+        let cs_len = u16::from_be_bytes([ch[pos], ch[pos + 1]]) as usize;
+        pos += 2 + cs_len;
+        if pos + 1 > ch.len() {
+            return out;
+        }
+        let comp_len = ch[pos] as usize;
+        pos += 1 + comp_len;
+        if pos + 2 > ch.len() {
+            return out;
+        }
+        let ext_len = u16::from_be_bytes([ch[pos], ch[pos + 1]]) as usize;
+        pos += 2;
+        let end = (pos + ext_len).min(ch.len());
+        while pos + 4 <= end {
+            let etype = u16::from_be_bytes([ch[pos], ch[pos + 1]]);
+            let elen = u16::from_be_bytes([ch[pos + 2], ch[pos + 3]]) as usize;
+            let body_end = (pos + 4 + elen).min(end);
+            out.push((etype, ch[pos + 4..body_end].to_vec()));
+            pos += 4 + elen;
+        }
+        out
+    }
+
+    fn capture_client_hello(preset: &str) -> Vec<u8> {
+        let ctx = build_boring_tcp_ctx(preset, false, None, None, None).expect("ctx build");
+        unsafe {
+            let ssl = ffi::SSL_new(ctx.ctx.as_ptr());
+            assert!(!ssl.is_null());
+            let rbio = ffi::BIO_new(ffi::BIO_s_mem());
+            let wbio = ffi::BIO_new(ffi::BIO_s_mem());
+            ffi::SSL_set_bio(ssl, rbio, wbio);
+            ffi::SSL_set_connect_state(ssl);
+            let _ = ffi::SSL_do_handshake(ssl);
+            let mut out = vec![0u8; 8192];
+            let n = ffi::BIO_read(wbio, out.as_mut_ptr() as *mut c_void, out.len() as c_int);
+            ffi::SSL_free(ssl);
+            assert!(n > 0, "expected ClientHello bytes");
+            out.truncate(n as usize);
+            out
+        }
+    }
+
+    #[test]
+    fn test_chrome_159_client_hello_has_trust_anchors_and_mldsa_sigalgs() {
+        let exts_159 = parse_client_hello_exts(&capture_client_hello("chrome_159"));
+        let exts_149 = parse_client_hello_exts(&capture_client_hello("chrome_149"));
+
+        let ta_159 = exts_159.iter().find(|(t, _)| *t == 0xca34).map(|(_, b)| b);
+        assert!(ta_159.is_some(), "chrome_159 must emit 0xca34 trust_anchors");
+        assert!(ta_159.unwrap().len() > 2, "chrome_159 0xca34 must contain Chromium trust anchor IDs");
+        assert!(
+            exts_149.iter().all(|(t, _)| *t != 0xca34),
+            "chrome_149 must not emit 0xca34 trust_anchors"
+        );
+
+        let sig_body = exts_159
+            .iter()
+            .find(|(t, _)| *t == 0x000d)
+            .map(|(_, b)| b)
+            .expect("signature_algorithms extension");
+        let sigs: Vec<u16> = sig_body[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_be_bytes(*c))
+            .collect();
+        // Leading GREASE sigalg (0x?a?a where hi==lo and (hi & 0x0f)==0x0a) + ML-DSA 44/65/87
+        let first = sigs[0];
+        assert_eq!(first >> 8, first & 0xff, "expected leading GREASE sigalg, got 0x{first:04x}");
+        assert_eq!(first & 0x0f, 0x0a, "expected leading GREASE sigalg, got 0x{first:04x}");
+        assert_eq!(&sigs[1..4], &[0x0904, 0x0905, 0x0906]);
+    }
 }
