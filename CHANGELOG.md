@@ -2,6 +2,14 @@
 
 All notable changes to `http_tls` are documented in this file.
 
+## [1.4.8] - 2026-12-24
+
+### Extended Client Hints Default Header Grouping
+- **Client Hints `header_order` Grouping (`src/lib.rs`, `tests/test_http_tls.py`):**
+  - Updated `resolve_effective_headers()` so caller-supplied extended Client Hints headers (`sec-ch-*`, e.g. `sec-ch-ua-full-version-list`, `sec-ch-ua-platform-version`, `sec-ch-ua-model`, `sec-ch-prefers-color-scheme`) are inserted immediately after the last existing `sec-ch-*` header when no explicit `header_order` is provided.
+  - Keeps extended Client Hints grouped before `user-agent`, `accept`, `sec-fetch-*`, `accept-encoding`, `accept-language`, and `priority` (matching Chrome wire order); non-`sec-ch-*` custom headers still append after `priority`, and presets with no default `sec-ch-*` headers (e.g. Safari/Firefox) keep normal append behavior.
+  - Added Rust unit test assertions and Python live wire-header regression tests.
+
 ## [1.4.7] - 2026-12-24
 
 ### W3C Fetch Mode Header Adaptation, Preset Header Removal (`None`/`null`), Chrome `Accept-Encoding` & Dynamic UA Inference

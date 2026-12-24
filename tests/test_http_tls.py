@@ -1993,6 +1993,26 @@ def test_chrome_fetch_mode_wire_headers_none_removal_and_dynamic_ua(http_server)
         r_no_ae = s.get(f"{base}/wire_headers", headers={"accept-encoding": None})
         assert "accept-encoding" not in r_no_ae.json()["headers"]
 
+        # Extended Client Hints stay grouped before user-agent / sec-fetch-* / priority without manual header_order
+        r_ch = s.get(
+            f"{base}/wire_headers",
+            headers={
+                "sec-ch-ua-full-version-list": '"Google Chrome";v="159.0.8154.113"',
+                "sec-ch-ua-platform-version": '"15.0.0"',
+                "sec-ch-ua-model": '""',
+                "sec-ch-prefers-color-scheme": "dark",
+                "x-extra": "1",
+            },
+        )
+        ch_order = [k.lower() for k in r_ch.json()["header_order"]]
+        assert ch_order.index("sec-ch-ua-platform") < ch_order.index("sec-ch-ua-full-version-list")
+        assert ch_order.index("sec-ch-ua-full-version-list") < ch_order.index("sec-ch-ua-platform-version")
+        assert ch_order.index("sec-ch-ua-platform-version") < ch_order.index("sec-ch-ua-model")
+        assert ch_order.index("sec-ch-ua-model") < ch_order.index("sec-ch-prefers-color-scheme")
+        assert ch_order.index("sec-ch-prefers-color-scheme") < ch_order.index("user-agent")
+        assert ch_order.index("accept-encoding") < ch_order.index("accept-language") < ch_order.index("priority")
+        assert ch_order.index("priority") < ch_order.index("x-extra")
+
         # Gzip decompression still works with standard Chrome Accept-Encoding
         r_gz = s.get(f"{base}/gzip")
         assert r_gz.text == "compressed-gzip-payload-ok"

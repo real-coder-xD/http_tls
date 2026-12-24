@@ -604,6 +604,15 @@ fn resolve_effective_headers(
     for (ck, cv) in caller_headers {
         if let Some(pos) = out.iter().position(|(ek, _)| ek.eq_ignore_ascii_case(&ck)) {
             out[pos].1 = cv;
+        } else if ck.to_ascii_lowercase().starts_with("sec-ch-") {
+            if let Some(last_ch) = out
+                .iter()
+                .rposition(|(ek, _)| ek.to_ascii_lowercase().starts_with("sec-ch-"))
+            {
+                out.insert(last_ch + 1, (ck, cv));
+            } else {
+                out.push((ck, cv));
+            }
         } else {
             out.push((ck, cv));
         }
@@ -3948,5 +3957,30 @@ mod tests {
         let acc_idx = names.iter().position(|k| k == "accept").unwrap();
         let pri_idx = names.iter().position(|k| k == "priority").unwrap();
         assert!(ua_idx < acc_idx && acc_idx < pri_idx);
+
+        // 5. Extended Client Hints stay grouped in the `sec-ch-*` cluster before `sec-fetch-*` & `priority`
+        let ch_req = vec![
+            (
+                "sec-ch-ua-full-version-list".to_string(),
+                "\"Google Chrome\";v=\"159.0.8154.113\"".to_string(),
+            ),
+            ("sec-ch-ua-platform-version".to_string(), "\"15.0.0\"".to_string()),
+            ("sec-ch-ua-model".to_string(), "\"\"".to_string()),
+            ("sec-ch-prefers-color-scheme".to_string(), "dark".to_string()),
+            ("x-custom".to_string(), "1".to_string()),
+        ];
+        let (grouped, _) =
+            resolve_effective_headers(&base, None, None, &[], &[], &ch_req, &[], Some("xhr"));
+        let gnames: Vec<String> = grouped.iter().map(|(k, _)| k.to_ascii_lowercase()).collect();
+        let idx = |n: &str| gnames.iter().position(|k| k == n).unwrap();
+        assert!(idx("sec-ch-ua-platform") < idx("sec-ch-ua-full-version-list"));
+        assert!(idx("sec-ch-ua-full-version-list") < idx("sec-ch-ua-platform-version"));
+        assert!(idx("sec-ch-ua-platform-version") < idx("sec-ch-ua-model"));
+        assert!(idx("sec-ch-ua-model") < idx("sec-ch-prefers-color-scheme"));
+        assert!(idx("sec-ch-prefers-color-scheme") < idx("user-agent"));
+        assert!(idx("user-agent") < idx("sec-fetch-mode"));
+        assert!(idx("accept-encoding") < idx("accept-language"));
+        assert!(idx("accept-language") < idx("priority"));
+        assert!(idx("priority") < idx("x-custom"));
     }
 }
