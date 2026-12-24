@@ -56,7 +56,7 @@ use wreq::redirect::{History, Policy};
 use wreq::tls::keylog::KeyLog;
 use wreq::tls::trust::{CertStore, Identity};
 use wreq::tls::{TlsInfo, TlsOptions};
-use wreq::{Client, Method, Proxy, RequestBuilder, Version};
+use wreq::{Client, IntoEmulation, Method, Proxy, RequestBuilder, Version};
 use wreq_util::Emulation;
 
 pub(crate) type BodyStream = Pin<Box<dyn Stream<Item = CoreResult<Bytes>> + Send + 'static>>;
@@ -384,10 +384,232 @@ fn dict_pairs(d: Option<&Bound<'_, PyDict>>) -> PyResult<Vec<(String, String)>> 
     let mut v = Vec::new();
     if let Some(d) = d {
         for (k, val) in d {
+            if val.is_none() {
+                continue;
+            }
             v.push((k.str()?.to_string(), val.str()?.to_string()));
         }
     }
     Ok(v)
+}
+
+#[cfg(feature = "python")]
+type PyHeaderPairs = (Vec<(String, String)>, Vec<String>);
+
+#[cfg(feature = "python")]
+fn dict_header_pairs(d: Option<&Bound<'_, PyDict>>) -> PyResult<PyHeaderPairs> {
+    let mut set_hdrs = Vec::new();
+    let mut removed = Vec::new();
+    if let Some(d) = d {
+        for (k, val) in d {
+            let ks = k.str()?.to_string();
+            if val.is_none() {
+                removed.push(ks);
+            } else {
+                set_hdrs.push((ks, val.str()?.to_string()));
+            }
+        }
+    }
+    Ok((set_hdrs, removed))
+}
+
+fn header_map_to_ordered_pairs(map: &HeaderMap) -> Vec<(String, String)> {
+    map.iter()
+        .map(|(k, v)| {
+            (
+                k.as_str().to_string(),
+                String::from_utf8_lossy(v.as_bytes()).into_owned(),
+            )
+        })
+        .collect()
+}
+
+fn is_non_navigate_request(
+    fetch_mode: Option<&str>,
+    caller_headers: &[(String, String)],
+    removed_headers: &[String],
+) -> bool {
+    let is_removed = |name: &str| removed_headers.iter().any(|r| r.eq_ignore_ascii_case(name));
+    let caller_val = |name: &str| -> Option<String> {
+        if is_removed(name) {
+            return None;
+        }
+        caller_headers
+            .iter()
+            .rev()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.trim().to_ascii_lowercase())
+    };
+
+    let caller_sfm = caller_val("sec-fetch-mode");
+    let caller_sfd = caller_val("sec-fetch-dest");
+
+    if let Some(ref sfm) = caller_sfm {
+        return sfm != "navigate";
+    }
+
+    if let Some(raw_mode) = fetch_mode {
+        let m = raw_mode.trim().to_ascii_lowercase();
+        if m == "navigate" {
+            if let Some(ref sfd) = caller_sfd {
+                return !matches!(
+                    sfd.as_str(),
+                    "document" | "iframe" | "frame" | "fencedframe" | "embed" | "object"
+                );
+            }
+            return false;
+        }
+        if matches!(
+            m.as_str(),
+            "cors" | "xhr" | "fetch" | "api" | "same-origin" | "no-cors"
+        ) {
+            return true;
+        }
+    }
+
+    if let Some(ref sfd) = caller_sfd {
+        return !matches!(
+            sfd.as_str(),
+            "document" | "iframe" | "frame" | "fencedframe" | "embed" | "object"
+        );
+    }
+
+    false
+}
+
+/// Merge preset default headers + dynamic UA/Client-Hints overrides + session defaults +
+/// per-request overrides/deletions (`None`/`null`), adapting navigate-only defaults
+/// (`upgrade-insecure-requests`, `sec-fetch-user`, `accept`, `priority`, `sec-fetch-*`)
+/// whenever `fetch_mode` or Fetch Metadata headers indicate a non-navigation (XHR/fetch/CORS)
+/// request. Preserves exact browser header insertion order without `HeaderMap::remove` swaps.
+#[allow(clippy::too_many_arguments)]
+fn resolve_effective_headers(
+    base_preset: &[(String, String)],
+    ua_ov: Option<&str>,
+    ch_ov: Option<&str>,
+    session_defaults: &[(String, String)],
+    session_removed: &[String],
+    req_headers: &[(String, String)],
+    req_removed: &[String],
+    fetch_mode: Option<&str>,
+) -> (Vec<(String, String)>, Vec<String>) {
+    let mut caller_headers: Vec<(String, String)> = Vec::with_capacity(
+        session_defaults.len() + req_headers.len(),
+    );
+    for (k, v) in session_defaults {
+        if req_removed.iter().any(|r| r.eq_ignore_ascii_case(k)) {
+            continue;
+        }
+        if let Some(pos) = caller_headers
+            .iter()
+            .position(|(ek, _)| ek.eq_ignore_ascii_case(k))
+        {
+            caller_headers[pos] = (k.clone(), v.clone());
+        } else {
+            caller_headers.push((k.clone(), v.clone()));
+        }
+    }
+    for (k, v) in req_headers {
+        if let Some(pos) = caller_headers
+            .iter()
+            .position(|(ek, _)| ek.eq_ignore_ascii_case(k))
+        {
+            caller_headers[pos] = (k.clone(), v.clone());
+        } else {
+            caller_headers.push((k.clone(), v.clone()));
+        }
+    }
+
+    let mut effective_removed: Vec<String> = Vec::with_capacity(
+        session_removed.len() + req_removed.len(),
+    );
+    for r in session_removed {
+        if !req_headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(r))
+            && !effective_removed.iter().any(|x| x.eq_ignore_ascii_case(r))
+        {
+            effective_removed.push(r.to_ascii_lowercase());
+        }
+    }
+    for r in req_removed {
+        if !effective_removed.iter().any(|x| x.eq_ignore_ascii_case(r)) {
+            effective_removed.push(r.to_ascii_lowercase());
+        }
+    }
+
+    let is_removed = |name: &str| {
+        effective_removed
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case(name))
+    };
+
+    let non_nav = is_non_navigate_request(fetch_mode, &caller_headers, &effective_removed);
+    let norm_fm = fetch_mode.map(|s| s.trim().to_ascii_lowercase());
+    let default_non_nav_mode = if norm_fm.as_deref() == Some("no-cors") {
+        "no-cors"
+    } else {
+        "cors"
+    };
+    let default_non_nav_site = if norm_fm.as_deref() == Some("same-origin") {
+        "same-origin"
+    } else {
+        "cross-site"
+    };
+
+    let mut out: Vec<(String, String)> = Vec::with_capacity(base_preset.len() + caller_headers.len());
+    let mut saw_ua = false;
+    let mut saw_ch = false;
+
+    for (k, v) in base_preset {
+        let kl = k.to_ascii_lowercase();
+        let mut val = v.clone();
+        if non_nav {
+            match kl.as_str() {
+                "upgrade-insecure-requests" | "sec-fetch-user" => continue,
+                "accept" => val = "*/*".to_string(),
+                "priority" => val = "u=1, i".to_string(),
+                "sec-fetch-dest" => val = "empty".to_string(),
+                "sec-fetch-mode" => val = default_non_nav_mode.to_string(),
+                "sec-fetch-site" => val = default_non_nav_site.to_string(),
+                _ => {}
+            }
+        }
+        if kl == "user-agent" {
+            saw_ua = true;
+            if let Some(ua) = ua_ov {
+                val = ua.to_string();
+            }
+        } else if kl == "sec-ch-ua" {
+            saw_ch = true;
+            if let Some(ch) = ch_ov {
+                val = ch.to_string();
+            }
+        }
+        if is_removed(&kl) {
+            continue;
+        }
+        out.push((k.clone(), val));
+    }
+
+    if !saw_ua && !is_removed("user-agent") {
+        if let Some(ua) = ua_ov {
+            out.push(("user-agent".to_string(), ua.to_string()));
+        }
+    }
+    if !saw_ch && !is_removed("sec-ch-ua") {
+        if let Some(ch) = ch_ov {
+            out.push(("sec-ch-ua".to_string(), ch.to_string()));
+        }
+    }
+
+    for (ck, cv) in caller_headers {
+        if let Some(pos) = out.iter().position(|(ek, _)| ek.eq_ignore_ascii_case(&ck)) {
+            out[pos].1 = cv;
+        } else {
+            out.push((ck, cv));
+        }
+    }
+
+    (out, effective_removed)
 }
 
 #[cfg(feature = "python")]
@@ -793,6 +1015,7 @@ pub(crate) struct SessionConfig {
     pub verify_ssl: bool,
     pub proxy: Option<String>,
     pub headers: Vec<(String, String)>,
+    pub removed_headers: Vec<String>,
     pub ca_bundle: Option<Vec<u8>>,
     pub client_cert: Option<Vec<u8>>,
     pub client_key: Option<Vec<u8>>,
@@ -827,6 +1050,8 @@ pub(crate) struct RequestInput {
     pub url: String,
     pub params: Vec<(String, String)>,
     pub headers: Vec<(String, String)>,
+    pub removed_headers: Vec<String>,
+    pub fetch_mode: Option<String>,
     pub cookies: Vec<(String, String)>,
     pub data: Option<Vec<u8>>,
     pub json: Option<String>,
@@ -858,6 +1083,7 @@ struct ClientKey {
 #[derive(Clone)]
 struct EmulationState {
     emulation: Emulation,
+    base_headers: Vec<(String, String)>,
     ua_override: Option<String>,
     sec_ch_ua_override: Option<String>,
     impersonate: String,
@@ -906,7 +1132,8 @@ pub struct NativeSession {
     emu_gen: AtomicU64,
     emu_state: AtomicPtr<PidEmuState>,
     initial_impersonate: String,
-    default_headers: HeaderMap,
+    default_headers: Vec<(String, String)>,
+    removed_default_headers: Vec<String>,
     header_order: Option<Vec<String>>,
     tls_options: Option<TlsOptions>,
     http2_options: Option<Http2Options>,
@@ -956,12 +1183,8 @@ impl NativeSession {
             ));
         }
 
-        let mut default_headers = HeaderMap::new();
-        for (k, v) in cfg.headers {
-            if let (Ok(hn), Ok(hv)) = (HeaderName::from_str(&k), HeaderValue::from_str(&v)) {
-                default_headers.insert(hn, hv);
-            }
-        }
+        let default_headers = cfg.headers;
+        let removed_default_headers = cfg.removed_headers;
 
         if let Some(ref raw) = cfg.ca_bundle {
             build_cert_store(raw)?;
@@ -1023,10 +1246,12 @@ impl NativeSession {
             cur_pid,
             doh_resolver,
         )));
+        let base_headers = header_map_to_ordered_pairs(&resolved.emulation.clone().into_emulation().headers);
         let emu_state = Box::into_raw(Box::new(PidEmuState {
             pid: cur_pid,
             state: Mutex::new(EmulationState {
                 emulation: resolved.emulation,
+                base_headers,
                 ua_override: resolved.ua_override,
                 sec_ch_ua_override: resolved.sec_ch_ua_override,
                 impersonate: resolved.canonical_name,
@@ -1042,6 +1267,7 @@ impl NativeSession {
             emu_state: AtomicPtr::new(emu_state),
             initial_impersonate: cfg.impersonate,
             default_headers,
+            removed_default_headers,
             header_order: cfg.header_order,
             tls_options: cfg.tls_options,
             http2_options: cfg.http2_options,
@@ -1126,8 +1352,11 @@ impl NativeSession {
                 Ok(g) => g.clone(),
                 Err(_) => {
                     let r = resolve_emulation(&self.initial_impersonate);
+                    let base_headers =
+                        header_map_to_ordered_pairs(&r.emulation.clone().into_emulation().headers);
                     EmulationState {
                         emulation: r.emulation,
+                        base_headers,
                         ua_override: r.ua_override,
                         sec_ch_ua_override: r.sec_ch_ua_override,
                         impersonate: r.canonical_name,
@@ -1228,7 +1457,15 @@ impl NativeSession {
             b = b.orig_headers(build_orig_headers(order));
         }
         if !self.default_headers.is_empty() {
-            b = b.default_headers(self.default_headers.clone());
+            let mut def_map = HeaderMap::with_capacity(self.default_headers.len());
+            for (k, v) in &self.default_headers {
+                if let (Ok(hn), Ok(hv)) = (HeaderName::from_str(k), HeaderValue::from_str(v)) {
+                    def_map.insert(hn, hv);
+                }
+            }
+            if !def_map.is_empty() {
+                b = b.default_headers(def_map);
+            }
         }
         for (domain, addrs) in &self.resolve_entries {
             b = b.resolve_to_addrs(domain.clone(), addrs.iter().copied());
@@ -1352,57 +1589,66 @@ impl NativeSession {
             None
         };
 
-        let (ua_ov, ch_ov) = if let Some(ref preset) = req.impersonate {
+        let (base_emu_hdrs, ua_ov, ch_ov) = if let Some(ref preset) = req.impersonate {
             let res = resolve_emulation(preset);
-            rb = rb.emulation(res.emulation);
-            (res.ua_override, res.sec_ch_ua_override)
+            let mut per_emu = res.emulation.into_emulation();
+            let base_hdrs = header_map_to_ordered_pairs(&std::mem::take(&mut per_emu.headers));
+            rb = rb.emulation(per_emu);
+            (base_hdrs, res.ua_override, res.sec_ch_ua_override)
         } else {
-            (emu_snap.ua_override.clone(), emu_snap.sec_ch_ua_override.clone())
+            (
+                emu_snap.base_headers.clone(),
+                emu_snap.ua_override.clone(),
+                emu_snap.sec_ch_ua_override.clone(),
+            )
         };
 
         if let Some(ref order) = req.header_order {
             rb = rb.orig_headers(build_orig_headers(order));
-        }
-
-        let has_caller_ua = req
-            .headers
-            .iter()
-            .any(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
-            || self.default_headers.contains_key(wreq::header::USER_AGENT);
-        let has_caller_ch = req
-            .headers
-            .iter()
-            .any(|(k, _)| k.eq_ignore_ascii_case("sec-ch-ua"))
-            || self.default_headers.contains_key("sec-ch-ua");
-        let has_caller_ct = req
-            .headers
-            .iter()
-            .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-            || self.default_headers.contains_key(wreq::header::CONTENT_TYPE);
-
-        let mut req_hdrs = HeaderMap::new();
-        if !has_caller_ua {
-            if let Some(ref ua) = ua_ov {
-                if let Ok(hv) = HeaderValue::from_str(ua) {
-                    req_hdrs.insert(wreq::header::USER_AGENT, hv);
-                }
-            }
-        }
-        if !has_caller_ch {
-            if let Some(ref ch) = ch_ov {
-                if let (Ok(hn), Ok(hv)) =
-                    (HeaderName::from_str("sec-ch-ua"), HeaderValue::from_str(ch))
-                {
-                    req_hdrs.insert(hn, hv);
-                }
+        } else if req.impersonate.is_some() {
+            if let Some(ref order) = self.header_order {
+                rb = rb.orig_headers(build_orig_headers(order));
             }
         }
 
-        for (k, v) in &req.headers {
-            if let (Ok(hn), Ok(hv)) = (HeaderName::from_str(k), HeaderValue::from_str(v)) {
-                req_hdrs.insert(hn, hv);
-            }
+        let (mut eff_pairs, eff_removed) = resolve_effective_headers(
+            &base_emu_hdrs,
+            ua_ov.as_deref(),
+            ch_ov.as_deref(),
+            &self.default_headers,
+            &self.removed_default_headers,
+            &req.headers,
+            &req.removed_headers,
+            req.fetch_mode.as_deref(),
+        );
+
+        let ae_explicitly_removed = eff_removed
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case("accept-encoding"))
+            && !eff_pairs
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("accept-encoding"));
+        let has_eff_ct = eff_pairs
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("content-type"));
+        let ct_explicitly_removed = eff_removed
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case("content-type"));
+
+        if !req.files.is_empty() {
+            // Strip any pre-existing Content-Type so `wreq::RequestBuilder::multipart` sets
+            // `multipart/form-data; boundary=...` instead of keeping a stale header.
+            eff_pairs.retain(|(k, _)| !k.eq_ignore_ascii_case("content-type"));
+        } else if req.data.is_none() && req.json.is_some() && !has_eff_ct && !ct_explicitly_removed {
+            eff_pairs.push(("content-type".to_string(), "application/json".to_string()));
         }
+
+        let redir_pairs = if use_cookie_redir {
+            eff_pairs.clone()
+        } else {
+            Vec::new()
+        };
+
         if !req.cookies.is_empty() {
             let mut merged_cookie = self
                 .jar
@@ -1410,17 +1656,11 @@ impl NativeSession {
                 .map(|c| format!("{}={}", c.name(), c.value()))
                 .collect::<Vec<_>>()
                 .join("; ");
-            if let Some(caller_c) = req_hdrs
-                .get(wreq::header::COOKIE)
-                .and_then(|v| v.to_str().ok())
+            if let Some((_, caller_c)) = eff_pairs
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
             {
                 merged_cookie = h3_transport::merge_cookie_header_values(&merged_cookie, caller_c);
-            } else if let Some(def_c) = self
-                .default_headers
-                .get(wreq::header::COOKIE)
-                .and_then(|v| v.to_str().ok())
-            {
-                merged_cookie = h3_transport::merge_cookie_header_values(&merged_cookie, def_c);
             }
             let per_req: String = req
                 .cookies
@@ -1430,19 +1670,31 @@ impl NativeSession {
                 .join("; ");
             merged_cookie = h3_transport::merge_cookie_header_values(&merged_cookie, &per_req);
             if !merged_cookie.is_empty() {
-                if let Ok(hv) = HeaderValue::from_str(&merged_cookie) {
-                    req_hdrs.insert(wreq::header::COOKIE, hv);
+                if let Some(pos) = eff_pairs
+                    .iter()
+                    .position(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+                {
+                    eff_pairs[pos].1 = merged_cookie;
+                } else {
+                    eff_pairs.push(("cookie".to_string(), merged_cookie));
                 }
             }
         }
-        if !req.files.is_empty() {
-            // Strip any pre-existing Content-Type so `wreq::RequestBuilder::multipart` sets
-            // `multipart/form-data; boundary=...` instead of keeping a stale header.
-            req_hdrs.remove(wreq::header::CONTENT_TYPE);
+
+        let mut req_hdrs = HeaderMap::with_capacity(eff_pairs.len());
+        for (k, v) in &eff_pairs {
+            if let (Ok(hn), Ok(hv)) = (HeaderName::from_str(k), HeaderValue::from_str(v)) {
+                req_hdrs.insert(hn, hv);
+            }
+        }
+
+        // Disable wreq's static client default-header layer because `req_hdrs` already contains the
+        // exact ordered preset + fetch_mode + override/removal header set. `orig_headers` still applies.
+        rb = rb.default_headers(false);
+        if ae_explicitly_removed {
+            rb = rb.gzip(false).brotli(false).deflate(false).zstd(false);
         }
         if !req_hdrs.is_empty() {
-            // `RequestBuilder::headers()` replaces matching preset/default headers
-            // instead of appending duplicates (unlike `RequestBuilder::header()`).
             rb = rb.headers(req_hdrs);
         }
 
@@ -1468,9 +1720,6 @@ impl NativeSession {
             }
             rb = rb.body(body.clone());
         } else if let Some(ref j) = req.json {
-            if !has_caller_ct {
-                rb = rb.header(wreq::header::CONTENT_TYPE, "application/json");
-            }
             if use_cookie_redir {
                 body_for_redir = Some(j.as_bytes().to_vec());
             }
@@ -1478,43 +1727,25 @@ impl NativeSession {
         }
 
         if use_cookie_redir {
-            let mut base_hdrs: Vec<(String, String)> = Vec::new();
-            if !has_caller_ua {
-                if let Some(ua) = ua_ov {
-                    base_hdrs.push(("user-agent".to_string(), ua));
-                }
-            }
-            if !has_caller_ch {
-                if let Some(ch) = ch_ov {
-                    base_hdrs.push(("sec-ch-ua".to_string(), ch));
-                }
-            }
-            if req.data.is_none() && req.json.is_some() && !has_caller_ct {
-                base_hdrs.push(("content-type".to_string(), "application/json".to_string()));
-            }
-            for (k, v) in &req.headers {
-                base_hdrs.push((k.clone(), v.clone()));
-            }
-            let def_cookie = self
-                .default_headers
-                .get(wreq::header::COOKIE)
-                .and_then(|v| v.to_str().ok())
-                .map(ToString::to_string);
+            let eff_order = req
+                .header_order
+                .clone()
+                .or_else(|| if req.impersonate.is_some() { self.header_order.clone() } else { None });
             Ok(PreparedWreq::CookieRedirect(Box::new(WreqCookieRedirect {
                 first: rb,
                 client,
                 method: m.as_str().to_string(),
                 url: final_url,
-                headers: base_hdrs,
-                default_cookie: def_cookie,
+                headers: redir_pairs,
                 per_req_cookies: req.cookies.clone(),
                 body: body_for_redir,
                 timeout: req_timeout,
                 proxy: req_proxy,
                 local_address: req_local_addr,
-                header_order: req.header_order.clone(),
+                header_order: eff_order,
                 impersonate: req.impersonate.clone(),
                 max_redirects: self.max_redirects,
+                disable_accept_encoding: ae_explicitly_removed,
             })))
         } else {
             Ok(PreparedWreq::Direct(rb))
@@ -1600,20 +1831,18 @@ impl NativeSession {
             )
         };
 
-        let mut merged_hdrs: Vec<(String, String)> = Vec::new();
-        for (k, v) in &self.default_headers {
-            merged_hdrs.push((
-                k.as_str().to_string(),
-                String::from_utf8_lossy(v.as_bytes()).into_owned(),
-            ));
-        }
-        for (k, v) in &req.headers {
-            if let Some(pos) = merged_hdrs.iter().position(|(ek, _)| ek.eq_ignore_ascii_case(k)) {
-                merged_hdrs[pos] = (k.clone(), v.clone());
-            } else {
-                merged_hdrs.push((k.clone(), v.clone()));
-            }
-        }
+        let base_h3_defaults =
+            default_h3_browser_headers(&preset_name, ua_ov.as_deref(), ch_ov.as_deref());
+        let (mut merged_hdrs, eff_removed_h3) = resolve_effective_headers(
+            &base_h3_defaults,
+            ua_ov.as_deref(),
+            ch_ov.as_deref(),
+            &self.default_headers,
+            &self.removed_default_headers,
+            &req.headers,
+            &req.removed_headers,
+            req.fetch_mode.as_deref(),
+        );
         if !req.cookies.is_empty() {
             let per_req: String = req
                 .cookies
@@ -1635,6 +1864,9 @@ impl NativeSession {
             }
         }
 
+        let ct_removed_h3 = eff_removed_h3
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case("content-type"));
         let body = if !req.files.is_empty() {
             let (ct, encoded) = encode_multipart_body(&req.files)?;
             if let Some(pos) = merged_hdrs
@@ -1649,9 +1881,10 @@ impl NativeSession {
         } else if let Some(ref b) = req.data {
             Some(b.clone())
         } else if let Some(ref j) = req.json {
-            if !merged_hdrs
-                .iter()
-                .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+            if !ct_removed_h3
+                && !merged_hdrs
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
             {
                 merged_hdrs.push(("content-type".to_string(), "application/json".to_string()));
             }
@@ -1690,25 +1923,10 @@ impl NativeSession {
         let eff_ca = req.ca_bundle.clone().or_else(|| self.ca_bundle.clone());
 
         let tcp_ech_spec = if allow_tcp_ech {
-            let defaults =
-                default_h3_browser_headers(&preset_name, ua_ov.as_deref(), ch_ov.as_deref());
-            let mut tcp_hdrs: Vec<(String, String)> = Vec::new();
-            for (dk, dv) in defaults {
-                if !merged_hdrs.iter().any(|(ck, _)| ck.eq_ignore_ascii_case(&dk)) {
-                    tcp_hdrs.push((dk, dv));
-                }
-            }
-            for (ck, cv) in &merged_hdrs {
-                if let Some(pos) = tcp_hdrs.iter().position(|(k, _)| k.eq_ignore_ascii_case(ck)) {
-                    tcp_hdrs[pos] = (ck.clone(), cv.clone());
-                } else {
-                    tcp_hdrs.push((ck.clone(), cv.clone()));
-                }
-            }
             Some(tcp_ech::TcpEchSpec {
                 method: req.method.to_uppercase(),
                 url: final_url.clone(),
-                headers: tcp_hdrs,
+                headers: merged_hdrs.clone(),
                 header_order: eff_header_order.clone(),
                 body: body.clone(),
                 timeout: eff_timeout,
@@ -1752,8 +1970,6 @@ impl NativeSession {
                 tls_info: self.tls_info,
                 keylog_file: self.keylog_file.clone(),
                 preset: preset_name,
-                ua_override: ua_ov,
-                sec_ch_ua_override: ch_ov,
                 alt_svc_port: req.alt_svc_port,
                 strict_h3: self.http3_only,
                 ech: eff_ech,
@@ -2223,6 +2439,8 @@ impl NativeSession {
 
     pub(crate) fn set_impersonate_core(&self, preset: &str) {
         let resolved = resolve_emulation(preset);
+        let base_headers =
+            header_map_to_ordered_pairs(&resolved.emulation.clone().into_emulation().headers);
         {
             let mut st = self
                 .emu_state_lock()
@@ -2230,6 +2448,7 @@ impl NativeSession {
                 .unwrap_or_else(|p| p.into_inner());
             let next_gen = st.generation.wrapping_add(1);
             st.emulation = resolved.emulation;
+            st.base_headers = base_headers;
             st.ua_override = resolved.ua_override;
             st.sec_ch_ua_override = resolved.sec_ch_ua_override;
             st.impersonate = resolved.canonical_name;
@@ -2324,7 +2543,6 @@ struct WreqCookieRedirect {
     method: String,
     url: url::Url,
     headers: Vec<(String, String)>,
-    default_cookie: Option<String>,
     per_req_cookies: Vec<(String, String)>,
     body: Option<Vec<u8>>,
     timeout: Option<Duration>,
@@ -2333,6 +2551,7 @@ struct WreqCookieRedirect {
     header_order: Option<Vec<String>>,
     impersonate: Option<String>,
     max_redirects: usize,
+    disable_accept_encoding: bool,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -2351,7 +2570,6 @@ async fn send_wreq_with_cookie_redirects(
         mut method,
         mut url,
         mut headers,
-        default_cookie,
         mut per_req_cookies,
         mut body,
         timeout,
@@ -2360,6 +2578,7 @@ async fn send_wreq_with_cookie_redirects(
         header_order,
         impersonate,
         max_redirects,
+        disable_accept_encoding,
     } = ctx;
 
     let mut history: Vec<HistoryTuple> = Vec::new();
@@ -2424,31 +2643,26 @@ async fn send_wreq_with_cookie_redirects(
             rb = rb.local_address(ip);
         }
         if let Some(ref preset) = impersonate {
-            rb = rb.emulation(resolve_emulation(preset).emulation);
+            let mut per_emu = resolve_emulation(preset).emulation.into_emulation();
+            per_emu.headers.clear();
+            rb = rb.emulation(per_emu);
         }
         if let Some(ref order) = header_order {
             rb = rb.orig_headers(build_orig_headers(order));
         }
 
-        let mut hdr_map = HeaderMap::new();
-        for (k, v) in &headers {
-            if let (Ok(hn), Ok(hv)) = (HeaderName::from_str(k), HeaderValue::from_str(v)) {
-                hdr_map.insert(hn, hv);
-            }
-        }
+        let mut hop_pairs = headers.clone();
         if !per_req_cookies.is_empty() {
             let mut merged_cookie = jar
                 .matches(url.as_str())
                 .map(|c| format!("{}={}", c.name(), c.value()))
                 .collect::<Vec<_>>()
                 .join("; ");
-            if let Some(caller_c) = hdr_map
-                .get(wreq::header::COOKIE)
-                .and_then(|v| v.to_str().ok())
+            if let Some((_, caller_c)) = hop_pairs
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
             {
                 merged_cookie = h3_transport::merge_cookie_header_values(&merged_cookie, caller_c);
-            } else if let Some(ref def_c) = default_cookie {
-                merged_cookie = h3_transport::merge_cookie_header_values(&merged_cookie, def_c);
             }
             let per_req: String = per_req_cookies
                 .iter()
@@ -2457,10 +2671,25 @@ async fn send_wreq_with_cookie_redirects(
                 .join("; ");
             merged_cookie = h3_transport::merge_cookie_header_values(&merged_cookie, &per_req);
             if !merged_cookie.is_empty() {
-                if let Ok(hv) = HeaderValue::from_str(&merged_cookie) {
-                    hdr_map.insert(wreq::header::COOKIE, hv);
+                if let Some(pos) = hop_pairs
+                    .iter()
+                    .position(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+                {
+                    hop_pairs[pos].1 = merged_cookie;
+                } else {
+                    hop_pairs.push(("cookie".to_string(), merged_cookie));
                 }
             }
+        }
+        let mut hdr_map = HeaderMap::with_capacity(hop_pairs.len());
+        for (k, v) in &hop_pairs {
+            if let (Ok(hn), Ok(hv)) = (HeaderName::from_str(k), HeaderValue::from_str(v)) {
+                hdr_map.insert(hn, hv);
+            }
+        }
+        rb = rb.default_headers(false);
+        if disable_accept_encoding {
+            rb = rb.gzip(false).brotli(false).deflate(false).zstd(false);
         }
         if !hdr_map.is_empty() {
             rb = rb.headers(hdr_map);
@@ -2755,12 +2984,16 @@ fn build_py_request_input(
     alt_svc_port: Option<u16>,
     ech: Option<bool>,
     ech_config_list: Option<Vec<u8>>,
+    fetch_mode: Option<String>,
 ) -> PyResult<RequestInput> {
+    let (hdr_pairs, removed_headers) = dict_header_pairs(headers)?;
     Ok(RequestInput {
         method: method.to_string(),
         url: url.to_string(),
         params: dict_pairs(params)?,
-        headers: dict_pairs(headers)?,
+        headers: hdr_pairs,
+        removed_headers,
+        fetch_mode,
         cookies: dict_pairs(cookies)?,
         data,
         json: json.map(ToString::to_string),
@@ -2862,6 +3095,7 @@ impl NativeSession {
             }
             None => (None, None),
         };
+        let (session_headers, removed_headers) = dict_header_pairs(headers)?;
         let cfg = SessionConfig {
             impersonate: impersonate.to_string(),
             timeout,
@@ -2869,7 +3103,8 @@ impl NativeSession {
             max_redirects,
             verify_ssl,
             proxy,
-            headers: dict_pairs(headers)?,
+            headers: session_headers,
+            removed_headers,
             ca_bundle,
             client_cert,
             client_key,
@@ -2915,7 +3150,7 @@ impl NativeSession {
         json = None, files = None, timeout = None, proxy = None, allow_redirects = None,
         verify = None, ca_bundle = None, header_order = None, impersonate = None,
         local_address = None, http3 = None, alt_svc_port = None, ech = None,
-        ech_config_list = None
+        ech_config_list = None, fetch_mode = None
     ))]
     #[allow(clippy::too_many_arguments)]
     pub fn request(
@@ -2941,11 +3176,12 @@ impl NativeSession {
         alt_svc_port: Option<u16>,
         ech: Option<bool>,
         ech_config_list: Option<Vec<u8>>,
+        fetch_mode: Option<String>,
     ) -> PyResult<NativeResponse> {
         let req = build_py_request_input(
             method, url, params, headers, cookies, data, json, files, timeout, proxy,
             allow_redirects, verify, ca_bundle, header_order, impersonate, local_address,
-            http3, alt_svc_port, ech, ech_config_list,
+            http3, alt_svc_port, ech, ech_config_list, fetch_mode,
         )?;
         Ok(py.allow_threads(|| self.execute_sync_core(&req))?)
     }
@@ -2955,7 +3191,7 @@ impl NativeSession {
         json = None, files = None, timeout = None, proxy = None, allow_redirects = None,
         verify = None, ca_bundle = None, header_order = None, impersonate = None,
         local_address = None, http3 = None, alt_svc_port = None, ech = None,
-        ech_config_list = None
+        ech_config_list = None, fetch_mode = None
     ))]
     #[allow(clippy::too_many_arguments)]
     pub fn async_request<'py>(
@@ -2981,11 +3217,12 @@ impl NativeSession {
         alt_svc_port: Option<u16>,
         ech: Option<bool>,
         ech_config_list: Option<Vec<u8>>,
+        fetch_mode: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let req = build_py_request_input(
             method, url, params, headers, cookies, data, json, files, timeout, proxy,
             allow_redirects, verify, ca_bundle, header_order, impersonate, local_address,
-            http3, alt_svc_port, ech, ech_config_list,
+            http3, alt_svc_port, ech, ech_config_list, fetch_mode,
         )?;
         let (rb, h3_spec, tcp_ech_spec, doh_client, jar, h3_pool, ech_cache, ticket_cache, doh_resolver) =
             py.allow_threads(|| -> CoreResult<_> {
@@ -3028,7 +3265,7 @@ impl NativeSession {
         json = None, files = None, timeout = None, proxy = None, allow_redirects = None,
         verify = None, ca_bundle = None, header_order = None, impersonate = None,
         local_address = None, http3 = None, alt_svc_port = None, ech = None,
-        ech_config_list = None
+        ech_config_list = None, fetch_mode = None
     ))]
     #[allow(clippy::too_many_arguments)]
     pub fn request_stream(
@@ -3054,11 +3291,12 @@ impl NativeSession {
         alt_svc_port: Option<u16>,
         ech: Option<bool>,
         ech_config_list: Option<Vec<u8>>,
+        fetch_mode: Option<String>,
     ) -> PyResult<NativeStream> {
         let req = build_py_request_input(
             method, url, params, headers, cookies, data, json, files, timeout, proxy,
             allow_redirects, verify, ca_bundle, header_order, impersonate, local_address,
-            http3, alt_svc_port, ech, ech_config_list,
+            http3, alt_svc_port, ech, ech_config_list, fetch_mode,
         )?;
         Ok(py.allow_threads(|| self.execute_stream_sync_core(&req))?)
     }
@@ -3068,7 +3306,7 @@ impl NativeSession {
         json = None, files = None, timeout = None, proxy = None, allow_redirects = None,
         verify = None, ca_bundle = None, header_order = None, impersonate = None,
         local_address = None, http3 = None, alt_svc_port = None, ech = None,
-        ech_config_list = None
+        ech_config_list = None, fetch_mode = None
     ))]
     #[allow(clippy::too_many_arguments)]
     pub fn async_request_stream<'py>(
@@ -3094,11 +3332,12 @@ impl NativeSession {
         alt_svc_port: Option<u16>,
         ech: Option<bool>,
         ech_config_list: Option<Vec<u8>>,
+        fetch_mode: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let req = build_py_request_input(
             method, url, params, headers, cookies, data, json, files, timeout, proxy,
             allow_redirects, verify, ca_bundle, header_order, impersonate, local_address,
-            http3, alt_svc_port, ech, ech_config_list,
+            http3, alt_svc_port, ech, ech_config_list, fetch_mode,
         )?;
         let (rb, h3_spec, tcp_ech_spec, doh_client, jar, h3_pool, ech_cache, ticket_cache, doh_resolver) =
             py.allow_threads(|| -> CoreResult<_> {
@@ -3361,6 +3600,11 @@ impl NativeSession {
                 .filter(|v| !v.is_none())
                 .map(|v| v.extract())
                 .transpose()?;
+            let fetch_mode: Option<String> = d
+                .get_item("fetch_mode")?
+                .filter(|v| !v.is_none())
+                .map(|v| v.extract())
+                .transpose()?;
 
             inputs.push(build_py_request_input(
                 &method,
@@ -3383,6 +3627,7 @@ impl NativeSession {
                 alt_svc_port,
                 ech,
                 ech_config_list,
+                fetch_mode,
             )?);
         }
 
@@ -3559,6 +3804,7 @@ mod tests {
             verify_ssl: true,
             proxy: None,
             headers: Vec::new(),
+            removed_headers: Vec::new(),
             ca_bundle: None,
             client_cert: None,
             client_key: None,
@@ -3636,5 +3882,71 @@ mod tests {
         let res = reader.join().expect("reader thread panicked");
         assert!(res.expect("read returned error").is_none());
         assert!(t0.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn test_fetch_mode_header_adaptation_removal_and_accept_encoding() {
+        let res = resolve_emulation("chrome_149");
+        let base = header_map_to_ordered_pairs(&res.emulation.into_emulation().headers);
+
+        // 1. Default navigate mode retains W3C navigate headers + Chrome Accept-Encoding with spaces
+        let (nav, _) = resolve_effective_headers(&base, None, None, &[], &[], &[], &[], None);
+        let get = |hdrs: &[(String, String)], name: &str| -> Option<String> {
+            hdrs.iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.clone())
+        };
+        assert_eq!(get(&nav, "upgrade-insecure-requests").as_deref(), Some("1"));
+        assert_eq!(get(&nav, "sec-fetch-user").as_deref(), Some("?1"));
+        assert_eq!(get(&nav, "sec-fetch-mode").as_deref(), Some("navigate"));
+        assert_eq!(get(&nav, "sec-fetch-dest").as_deref(), Some("document"));
+        assert_eq!(get(&nav, "priority").as_deref(), Some("u=0, i"));
+        assert!(get(&nav, "accept").unwrap_or_default().starts_with("text/html"));
+        assert_eq!(
+            get(&nav, "accept-encoding").as_deref(),
+            Some("gzip, deflate, br, zstd")
+        );
+
+        // 2. XHR/CORS fetch_mode strips navigate-only headers and switches accept & priority
+        let (xhr, _) =
+            resolve_effective_headers(&base, None, None, &[], &[], &[], &[], Some("xhr"));
+        assert!(get(&xhr, "upgrade-insecure-requests").is_none());
+        assert!(get(&xhr, "sec-fetch-user").is_none());
+        assert_eq!(get(&xhr, "sec-fetch-mode").as_deref(), Some("cors"));
+        assert_eq!(get(&xhr, "sec-fetch-dest").as_deref(), Some("empty"));
+        assert_eq!(get(&xhr, "accept").as_deref(), Some("*/*"));
+        assert_eq!(get(&xhr, "priority").as_deref(), Some("u=1, i"));
+        assert_eq!(
+            get(&xhr, "accept-encoding").as_deref(),
+            Some("gzip, deflate, br, zstd")
+        );
+
+        // 3. Manual sec-fetch-mode: cors / sec-fetch-dest: empty triggers same cleanup
+        let manual_req = vec![
+            ("sec-fetch-mode".to_string(), "cors".to_string()),
+            ("sec-fetch-dest".to_string(), "empty".to_string()),
+        ];
+        let (cors, _) =
+            resolve_effective_headers(&base, None, None, &[], &[], &manual_req, &[], None);
+        assert!(get(&cors, "upgrade-insecure-requests").is_none());
+        assert!(get(&cors, "sec-fetch-user").is_none());
+        assert_eq!(get(&cors, "accept").as_deref(), Some("*/*"));
+        assert_eq!(get(&cors, "priority").as_deref(), Some("u=1, i"));
+
+        // 4. Explicit None/null deletion removes preset headers while preserving relative order
+        let removed = vec![
+            "upgrade-insecure-requests".to_string(),
+            "sec-fetch-user".to_string(),
+        ];
+        let (del, eff_rem) =
+            resolve_effective_headers(&base, None, None, &[], &[], &[], &removed, None);
+        assert!(get(&del, "upgrade-insecure-requests").is_none());
+        assert!(get(&del, "sec-fetch-user").is_none());
+        assert!(eff_rem.iter().any(|x| x == "upgrade-insecure-requests"));
+        let names: Vec<String> = del.iter().map(|(k, _)| k.to_ascii_lowercase()).collect();
+        let ua_idx = names.iter().position(|k| k == "user-agent").unwrap();
+        let acc_idx = names.iter().position(|k| k == "accept").unwrap();
+        let pri_idx = names.iter().position(|k| k == "priority").unwrap();
+        assert!(ua_idx < acc_idx && acc_idx < pri_idx);
     }
 }

@@ -19,7 +19,7 @@ import random as _random
 import tempfile as _tempfile
 import threading as _threading
 import time as _time
-from typing import Any, AsyncIterator, Callable, Dict, Iterator, List, Optional, Sequence, Tuple, Union
+from typing import Any, AsyncIterator, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple, Union
 from urllib.parse import urlencode, urljoin, urlparse, urlunparse
 
 from http_tls import challenge as _challenge
@@ -130,7 +130,7 @@ class Session:
         allow_redirects: bool = True,
         follow_redirects: bool = True,
         max_redirects: int = 10,
-        headers: Optional[Dict[str, str]] = None,
+        headers: Optional[Mapping[str, Optional[str]]] = None,
         header_order: Optional[Sequence[str]] = None,
         params: Optional[Dict[str, Any]] = None,
         cookies: Optional[Dict[str, str]] = None,
@@ -627,7 +627,9 @@ class Session:
             _atomic_write_json(path, state)
         return state
 
-    def _record_har_entry(self, method: str, url: str, req_headers: Optional[Dict[str, str]], resp: Response) -> None:
+    def _record_har_entry(
+        self, method: str, url: str, req_headers: Optional[Mapping[str, Optional[str]]], resp: Response
+    ) -> None:
         if not self.record_har:
             return
         now_iso = _dt.datetime.now(_dt.timezone.utc).isoformat()
@@ -671,7 +673,11 @@ class Session:
                 "method": method.upper(),
                 "url": url,
                 "httpVersion": resp.http_version,
-                "headers": [{"name": k, "value": v} for k, v in (req_headers or {}).items()],
+                "headers": [
+                    {"name": k, "value": v}
+                    for k, v in (req_headers or {}).items()
+                    if v is not None
+                ],
                 "cookies": [{"name": k, "value": v} for k, v in self.cookies.get_dict().items()],
                 "queryString": [],
                 "headersSize": -1,
@@ -911,13 +917,14 @@ class Session:
                 raw_url = str(spec.pop("url"))
 
             full_url = self._resolve_url(raw_url)
-            item_hdrs = dict(spec.get("headers") or {})
+            item_hdrs: Dict[str, Optional[str]] = dict(spec.get("headers") or {})
             item_params = spec.get("params")
+            eff_fetch_mode = spec.get("fetch_mode") if spec.get("fetch_mode") is not None else self.fetch_mode
             with self._state_lock:
                 hdr_snap = self.headers.copy()
             _apply_fetch_headers(
                 item_hdrs,
-                spec.get("fetch_mode") if spec.get("fetch_mode") is not None else self.fetch_mode,
+                eff_fetch_mode,
                 self._last_url if self.auto_referer else None,
                 existing_headers=hdr_snap,
             )
@@ -953,6 +960,7 @@ class Session:
                 http3=spec.get("http3"),
                 ech=spec.get("ech"),
                 ech_config_list=spec.get("ech_config_list"),
+                fetch_mode=eff_fetch_mode,
             )
             native_specs.append(args)
             meta_list.append((method, full_url, args.get("headers"), args.get("proxy")))
@@ -982,7 +990,7 @@ class Session:
         method: str,
         url: str,
         params: Optional[Dict[str, Any]],
-        headers: Optional[Dict[str, str]],
+        headers: Optional[Mapping[str, Optional[str]]],
         cookies: Optional[Dict[str, str]],
         data: Optional[Union[bytes, str, Dict[str, Any]]],
         json: Optional[Any],
@@ -1000,6 +1008,7 @@ class Session:
         ech: Optional[bool] = None,
         ech_config_list: Optional[bytes] = None,
         include_session_params: bool = True,
+        fetch_mode: Optional[str] = None,
     ) -> Dict[str, Any]:
         with self._state_lock:
             merged_hdrs = self.headers.copy()
@@ -1097,6 +1106,7 @@ class Session:
             alt_svc_port=alt_port,
             ech=ech,
             ech_config_list=ech_config_list,
+            fetch_mode=fetch_mode,
         )
 
     def _wrap_native(self, native: Any, stream: bool, is_async: bool = False) -> Response:
@@ -1156,7 +1166,7 @@ class Session:
         method: str,
         url: str,
         params: Optional[Dict[str, Any]] = None,
-        headers: Optional[Dict[str, str]] = None,
+        headers: Optional[Mapping[str, Optional[str]]] = None,
         cookies: Optional[Dict[str, str]] = None,
         data: Optional[Union[bytes, str, Dict[str, Any]]] = None,
         json: Optional[Any] = None,
@@ -1182,13 +1192,14 @@ class Session:
             allow_redirects = follow_redirects
         full_url = self._resolve_url(url)
         auth_obj = _coerce_auth(auth if auth is not None else self.auth)
-        req_headers = dict(headers) if headers else {}
+        req_headers: Dict[str, Optional[str]] = dict(headers) if headers else {}
+        eff_fetch_mode = fetch_mode if fetch_mode is not None else self.fetch_mode
         with self._state_lock:
             hdr_snap = self.headers.copy()
             params_snap = dict(self.params) if self.params else {}
         _apply_fetch_headers(
             req_headers,
-            fetch_mode if fetch_mode is not None else self.fetch_mode,
+            eff_fetch_mode,
             self._last_url if self.auto_referer else None,
             existing_headers=hdr_snap,
         )
@@ -1225,7 +1236,7 @@ class Session:
                     {
                         "method": method.upper(),
                         "url": full_url,
-                        "headers": dict(merged_cid.items()),
+                        "headers": {k: v for k, v in merged_cid.items() if v is not None},
                         "params": mock_params,
                         "cookies": self._cookies_for_mock_url(full_url, cookies),
                         "data": data,
@@ -1243,7 +1254,7 @@ class Session:
                             {
                                 "method": method.upper(),
                                 "url": retry_url,
-                                "headers": dict(merged_cid.items()),
+                                "headers": {k: v for k, v in merged_cid.items() if v is not None},
                                 "params": None,
                                 "cookies": self._cookies_for_mock_url(retry_url, cookies),
                                 "data": data,
@@ -1300,6 +1311,7 @@ class Session:
                         method, full_url, params, req_headers, cookies, data, json, norm_files,
                         timeout, verify, proxies, attempt_proxy, allow_redirects, auth_obj,
                         header_order, attempt_imp, local_address, http3, ech, ech_config_list,
+                        fetch_mode=eff_fetch_mode,
                     )
                     call = self._session.request_stream if stream else self._session.request
                     resp = self._wrap_native(call(**args), stream=stream, is_async=False)
@@ -1336,6 +1348,7 @@ class Session:
                                 timeout, verify, proxies, attempt_proxy, allow_redirects, None,
                                 header_order, attempt_imp, local_address, http3, ech, ech_config_list,
                                 include_session_params=False,
+                                fetch_mode=eff_fetch_mode,
                             )
                             call = self._session.request_stream if stream else self._session.request
                             resp = self._wrap_native(call(**args), stream=stream, is_async=False)
@@ -1414,7 +1427,7 @@ class Session:
             merged_hdrs.update(headers)
         if auth_obj is not None and not isinstance(auth_obj, DigestAuth):
             auth_obj.apply(merged_hdrs)  # type: ignore[arg-type]
-        req_headers = dict(merged_hdrs.items())
+        req_headers = {k: v for k, v in merged_hdrs.items() if v is not None}
 
         merged_params: Optional[Dict[str, str]] = None
         if session_params_snap or params:
@@ -1476,7 +1489,7 @@ class Session:
     def ws_connect(
         self,
         url: str,
-        headers: Optional[Dict[str, str]] = None,
+        headers: Optional[Mapping[str, Optional[str]]] = None,
         proxy: Optional[str] = None,
         proxies: Optional[Dict[str, str]] = None,
         verify: Optional[bool] = None,
@@ -1797,7 +1810,7 @@ class AsyncSession:
         method: str,
         url: str,
         params: Optional[Dict[str, Any]] = None,
-        headers: Optional[Dict[str, str]] = None,
+        headers: Optional[Mapping[str, Optional[str]]] = None,
         cookies: Optional[Dict[str, str]] = None,
         data: Optional[Union[bytes, str, Dict[str, Any]]] = None,
         json: Optional[Any] = None,
@@ -1825,13 +1838,14 @@ class AsyncSession:
 
         full_url = s._resolve_url(url)
         auth_obj = _coerce_auth(auth if auth is not None else s.auth)
-        req_headers = dict(headers) if headers else {}
+        req_headers: Dict[str, Optional[str]] = dict(headers) if headers else {}
+        eff_fetch_mode = fetch_mode if fetch_mode is not None else s.fetch_mode
         with s._state_lock:
             hdr_snap = s.headers.copy()
             params_snap = dict(s.params) if s.params else {}
         _apply_fetch_headers(
             req_headers,
-            fetch_mode if fetch_mode is not None else s.fetch_mode,
+            eff_fetch_mode,
             s._last_url if s.auto_referer else None,
             existing_headers=hdr_snap,
         )
@@ -1866,7 +1880,7 @@ class AsyncSession:
                     {
                         "method": method.upper(),
                         "url": full_url,
-                        "headers": dict(merged_cid.items()),
+                        "headers": {k: v for k, v in merged_cid.items() if v is not None},
                         "params": mock_params,
                         "cookies": s._cookies_for_mock_url(full_url, cookies),
                         "data": data,
@@ -1884,7 +1898,7 @@ class AsyncSession:
                             {
                                 "method": method.upper(),
                                 "url": retry_url,
-                                "headers": dict(merged_cid.items()),
+                                "headers": {k: v for k, v in merged_cid.items() if v is not None},
                                 "params": None,
                                 "cookies": s._cookies_for_mock_url(retry_url, cookies),
                                 "data": data,
@@ -1941,6 +1955,7 @@ class AsyncSession:
                         method, full_url, params, req_headers, cookies, data, json, norm_files,
                         timeout, verify, proxies, attempt_proxy, allow_redirects, auth_obj,
                         header_order, attempt_imp, local_address, http3, ech, ech_config_list,
+                        fetch_mode=eff_fetch_mode,
                     )
                     call = s._session.async_request_stream if stream else s._session.async_request
                     resp = s._wrap_native(await call(**args), stream=stream, is_async=True)
@@ -1975,6 +1990,7 @@ class AsyncSession:
                                 timeout, verify, proxies, attempt_proxy, allow_redirects, None,
                                 header_order, attempt_imp, local_address, http3, ech, ech_config_list,
                                 include_session_params=False,
+                                fetch_mode=eff_fetch_mode,
                             )
                             call = s._session.async_request_stream if stream else s._session.async_request
                             resp = s._wrap_native(await call(**args), stream=stream, is_async=True)
@@ -2039,7 +2055,7 @@ class AsyncSession:
     async def ws_connect(
         self,
         url: str,
-        headers: Optional[Dict[str, str]] = None,
+        headers: Optional[Mapping[str, Optional[str]]] = None,
         proxy: Optional[str] = None,
         proxies: Optional[Dict[str, str]] = None,
         verify: Optional[bool] = None,

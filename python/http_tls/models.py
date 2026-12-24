@@ -68,7 +68,7 @@ except ImportError:
     JsonDocument = Any  # type: ignore[misc, assignment]
     _RustSession = None
     _NativeWebSocket = None
-    __version__ = "1.4.6"
+    __version__ = "1.4.7"
     _rust_parse_html = None
     _rust_parse_json = None
     _rust_extract_re = None
@@ -412,7 +412,7 @@ def parse_akamai_h2_to_http2_options(akamai_fp: str) -> Dict[str, Any]:
 
 
 def _apply_fetch_headers(
-    req_headers: Dict[str, str],
+    req_headers: Dict[str, Optional[str]],
     fetch_mode: Optional[str],
     referer: Optional[str],
     existing_headers: Optional[Any] = None,

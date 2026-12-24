@@ -462,7 +462,7 @@ if hasattr(os, "register_at_fork"):
 
 
 def infer_impersonate_from_user_agent(ua: str) -> Optional[str]:
-    """Map a browser `User-Agent` string to the closest verified native `http_tls` preset."""
+    """Map a browser `User-Agent` string to the matching `http_tls` preset (supports dynamic newer Chrome/Edge/Firefox versions)."""
     if not ua:
         return None
     low = ua.lower()
@@ -476,7 +476,7 @@ def infer_impersonate_from_user_agent(ua: str) -> Optional[str]:
     if m_edge:
         ver = int(m_edge.group(1))
         supported_edge = (101, 122, 127, 131, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148)
-        best = min(supported_edge, key=lambda x: (abs(x - min(ver, 148)), -x))
+        best = ver if ver > 148 else min(supported_edge, key=lambda x: (abs(x - ver), -x))
         if is_mac:
             return f"edge_{best}_macos"
         if is_linux:
@@ -502,7 +502,7 @@ def infer_impersonate_from_user_agent(ua: str) -> Optional[str]:
         if is_android:
             return "firefox_android_135"
         supported_ff = (109, 117, 128, 133, 135, 136, 139, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151)
-        best = min(supported_ff, key=lambda x: (abs(x - min(ver, 151)), -x))
+        best = ver if ver > 151 else min(supported_ff, key=lambda x: (abs(x - ver), -x))
         if is_mac:
             return f"firefox_{best}_macos"
         if is_linux:
@@ -519,7 +519,7 @@ def infer_impersonate_from_user_agent(ua: str) -> Optional[str]:
             131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145,
             146, 147, 148, 149,
         )
-        best = min(supported_chr, key=lambda x: (abs(x - min(ver, 149)), -x))
+        best = ver if ver > 149 else min(supported_chr, key=lambda x: (abs(x - ver), -x))
         if is_android:
             return f"chrome_{best}_android"
         if is_mac:

@@ -2,7 +2,6 @@
 use crate::doh::{fetch_ech_config_list, DohResolver, EchCache};
 use crate::error::{CoreError, CoreResult};
 use crate::options::QuicOptions;
-use crate::presets::default_h3_browser_headers;
 use crate::quic_boring::{self, TicketCache};
 use crate::socks5_udp;
 use crate::{
@@ -43,8 +42,6 @@ pub(crate) struct H3RequestSpec {
     pub(crate) tls_info: bool,
     pub(crate) keylog_file: Option<String>,
     pub(crate) preset: String,
-    pub(crate) ua_override: Option<String>,
-    pub(crate) sec_ch_ua_override: Option<String>,
     pub(crate) alt_svc_port: Option<u16>,
     pub(crate) strict_h3: bool,
     pub(crate) ech: bool,
@@ -1259,21 +1256,9 @@ async fn open_h3_single_hop(
     let method = http::Method::from_bytes(method_str.as_bytes())
         .map_err(|e| CoreError::value(format!("Invalid HTTP method '{method_str}': {e}")))?;
 
-    // Merge browser defaults + session/caller headers + cookie jar
-    let defaults = default_h3_browser_headers(
-        &spec.preset,
-        spec.ua_override.as_deref(),
-        spec.sec_ch_ua_override.as_deref(),
-    );
-    let mut merged: Vec<(String, String)> = Vec::new();
-    for (dk, dv) in defaults {
-        if !spec.headers.iter().any(|(ck, _)| ck.eq_ignore_ascii_case(&dk)) {
-            merged.push((dk, dv));
-        }
-    }
-    for (ck, cv) in &spec.headers {
-        merged.push((ck.clone(), cv.clone()));
-    }
+    // `spec.headers` already contains ordered browser defaults + fetch_mode adaptations +
+    // session/caller overrides & deletions resolved in `prepare_h3_core`.
+    let mut merged: Vec<(String, String)> = spec.headers.clone();
 
     // Attach cookies from shared RFC 6265 Jar (deduplicated; caller overrides jar on duplicate names)
     let jar_cookies: Vec<String> = jar

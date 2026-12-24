@@ -19,6 +19,26 @@ with http_tls.Session(
     r = s.get("https://tls.peet.ws/api/all")
 ```
 
+## Fetch Mode (`navigate` vs `xhr`/`cors`/`fetch`) & Deleting Preset Headers (`None`)
+
+- `fetch_mode="navigate"` (default): keeps document navigation defaults (`upgrade-insecure-requests: 1`, `sec-fetch-user: ?1`, `sec-fetch-mode: navigate`, `sec-fetch-dest: document`, `accept: text/html,...`, `priority: u=0, i`, `accept-encoding: gzip, deflate, br, zstd`).
+- `fetch_mode="xhr"` / `"cors"` / `"fetch"` / `"api"` / `"same-origin"` / `"no-cors"` — or manually sending `sec-fetch-mode: cors` / `sec-fetch-dest: empty`: automatically removes `upgrade-insecure-requests` and `sec-fetch-user` from the wire and adjusts default `accept: */*` and `priority: u=1, i` across HTTP/1.1, HTTP/2, HTTP/3, and TCP ECH while preserving TLS JA4, HTTP/2 framing, and `header_order`.
+- Pass `None` as a header value (`headers={"upgrade-insecure-requests": None, "sec-fetch-user": None}`) to strip any preset/session header cleanly from the wire.
+
+```python
+import http_tls
+
+with http_tls.Session(impersonate="chrome_159") as s:
+    # XHR / GraphQL API call with authentic Chrome Fetch Metadata & Priority
+    api = s.post("https://api.example.com/graphql", json={"op": "feed"}, fetch_mode="xhr")
+
+    # Explicitly delete preset headers while preserving wire order for remaining headers
+    clean = s.get(
+        "https://example.com/",
+        headers={"upgrade-insecure-requests": None, "sec-fetch-user": None},
+    )
+```
+
 ## Custom Origin IP (`resolve`), IPv6 `/64` Rotation & mTLS
 
 ```python

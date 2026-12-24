@@ -564,6 +564,34 @@ with http_tls.Session(
     resp = s.get("https://tls.peet.ws/api/all")
 ```
 
+### Fetch Mode (`navigate` vs `xhr`/`cors`/`fetch`) & Deleting Preset Headers (`None`)
+
+By default, browser presets emit authentic document navigation headers (`upgrade-insecure-requests: 1`, `sec-fetch-user: ?1`, `sec-fetch-mode: navigate`, `sec-fetch-dest: document`, `accept: text/html,...`, `priority: u=0, i`, `accept-encoding: gzip, deflate, br, zstd`).
+
+When calling JSON/GraphQL/API endpoints (or mirroring real browser `fetch()` / `XMLHttpRequest`), the Rust core automatically switches to W3C Fetch Metadata defaults — **stripping** `upgrade-insecure-requests` and `sec-fetch-user`, updating `accept: */*` and `priority: u=1, i` while preserving exact browser TLS JA4, HTTP/2 frame order, `accept-encoding`, and `header_order`:
+
+- **Via `fetch_mode`**: pass `fetch_mode="xhr"` / `"cors"` / `"fetch"` / `"api"` / `"same-origin"` / `"no-cors"` on `Session(...)` or per request (`session.post(..., fetch_mode="xhr")`).
+- **Via manual Fetch Metadata headers**: passing `headers={"sec-fetch-mode": "cors", "sec-fetch-dest": "empty"}` triggers the exact same cleanup automatically so `sec-fetch-user: ?1` and `upgrade-insecure-requests: 1` never leak onto API requests.
+- **Via explicit `None` deletion**: pass `None` for any preset or session header (e.g. `headers={"upgrade-insecure-requests": None, "sec-fetch-user": None}` or `{"accept-encoding": None}`) to omit it completely from the wire without disturbing `header_order`.
+
+```python
+import http_tls
+
+with http_tls.Session(impersonate="chrome_159") as s:
+    # 1. Document navigation (default): sends upgrade-insecure-requests: 1, sec-fetch-user: ?1, priority: u=0, i
+    page = s.get("https://example.com/")
+
+    # 2. XHR / Fetch / GraphQL API: strips navigate-only headers, sends accept: */*, priority: u=1, i,
+    #    sec-fetch-mode: cors, sec-fetch-dest: empty, accept-encoding: gzip, deflate, br, zstd
+    api = s.post("https://example.com/graphql", json={"query": "{ viewer { id } }"}, fetch_mode="xhr")
+
+    # 3. Explicitly remove any preset header from the wire while keeping remaining header_order intact
+    custom = s.get(
+        "https://example.com/custom",
+        headers={"upgrade-insecure-requests": None, "sec-fetch-user": None},
+    )
+```
+
 ---
 
 ## Proxies, DNS-over-HTTPS (DoH), Custom `resolve` & IPv6 `/64` Binding
@@ -651,7 +679,7 @@ with http_tls.Session(
 
 `http_tls` is a pure HTTP client (no embedded V8 engine). For L4/L7 TLS + HTTP/2 fingerprinting it handles traffic natively in Rust; when a target serves a JavaScript proof-of-work or Turnstile challenge (`resp.challenge is not None`), bridge directly to a stealth browser solver or reuse Playwright / Camoufox `storage_state.json`.
 
-- `◈` **Automatic Fingerprint Alignment**: `load_storage_state()` and all built-in solvers extract `User-Agent` and `Sec-CH-UA*` Client Hints, infer the matching verified preset via `infer_impersonate_from_user_agent()`, and hot-swap the active Rust BoringSSL + HTTP/2 profile via `session.set_impersonate()` so TLS JA4, HTTP/2 `SETTINGS`, Client Hints, and `User-Agent` never mismatch.
+- `◈` **Automatic Fingerprint Alignment**: `load_storage_state()` and all built-in solvers extract `User-Agent` and `Sec-CH-UA*` Client Hints, infer the matching preset via `infer_impersonate_from_user_agent()` (including dynamic newer browser versions such as `Chrome/159.0.0.0` → `chrome_159` with authentic Chromium GREASE), and hot-swap the active Rust BoringSSL + HTTP/2 profile via `session.set_impersonate()` so TLS JA4, HTTP/2 `SETTINGS`, Client Hints, and `User-Agent` never mismatch.
 - `◈` **Per-Domain Singleflight & Warm Browser Reuse**: Concurrent challenge solves on the same domain coalesce into a single browser run with a TTL clearance cache (`cache_ttl=15.0`) and optional warm browser reuse (`keep_warm=True`), preventing Thundering Herd process storms.
 - `◈` **Active Turnstile Checkbox Clicking**: `BestDriverSolver` and `PlaywrightSolver` actively locate and click Cloudflare Turnstile checkboxes (piercing open/closed Shadow DOM and challenge iframes with humanized cursor movement).
 
@@ -840,7 +868,7 @@ Full C-ABI Handbook (all 19 functions, JSON schemas, Streaming, WebSockets, PHP/
 | `verify` | `bool \| str` | `True` | `True`, `False`, or path to a custom CA `.pem`/`.der` bundle |
 | `cert` | `str \| tuple[str, str]` | `None` | Client mTLS certificate (`combined.pem` or `(crt, key)`) |
 | `proxy` / `proxies` / `proxies_pool` | `str \| dict \| list` | `None` | HTTP/HTTPS/SOCKS5 proxy or round-robin proxy list |
-| `headers` / `header_order` | `dict \| list[str]` | `None` | Default headers and exact wire header order/casing |
+| `headers` / `header_order` | `dict \| list[str]` | `None` | Default headers (`None` value deletes a preset/session header from the wire) and exact wire header order/casing |
 | `params` / `cookies` | `dict` | `None` | Default query parameters and session cookies |
 | `auth` | `tuple \| AuthBase` | `None` | `(user, pass)`, `BasicAuth`, `BearerAuth`, or `DigestAuth` |
 | `ja3` / `akamai_h2` / `tls_options` / `http2_options` / `quic_options` | `str \| dict` | `None` | Custom JA3, Akamai H2 (incl. TCP ECH), BoringSSL TLS, H2, and QUIC/H3 framing overrides |
@@ -851,7 +879,7 @@ Full C-ABI Handbook (all 19 functions, JSON schemas, Streaming, WebSockets, PHP/
 | `resolve` | `dict[str, str \| list]` | `None` | Custom DNS / origin IP mapping (`{"host": "ip"}`) |
 | `local_address` / `interface` | `str` | `None` | Bind outbound IPv4/IPv6 address or network interface |
 | `system_dns` | `bool` | `False` | Disable built-in Hickory async DNS and use OS resolver |
-| `auto_referer` / `fetch_mode` | `bool \| str` | `False` / `None` | Chain `Referer` and emit coherent `Sec-Fetch-*` headers |
+| `auto_referer` / `fetch_mode` | `bool \| str` | `False` / `None` | Chain `Referer` and adapt `Sec-Fetch-*` / `Accept` / `Priority` / navigate headers (`navigate`, `xhr`, `cors`, `fetch`, `same-origin`, `no-cors`) |
 | `retries` / `retry_backoff` / `retry_statuses` | `int \| float \| tuple` | `0` | Automatic retry count, exponential backoff base, and status codes |
 | `retry_on_challenge` / `rotate_impersonate` | `bool` | `False` | Auto-retry and rotate preset/proxy on WAF challenge |
 | `storage_state` / `flare_solverr_url` / `solver` | `str \| dict \| callable` | `None` | Playwright `storage_state.json`, `BestDriverSolver`, or FlareSolverr |

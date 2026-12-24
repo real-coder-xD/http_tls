@@ -2,6 +2,23 @@
 
 All notable changes to `http_tls` are documented in this file.
 
+## [1.4.7] - 2026-12-24
+
+### W3C Fetch Mode Header Adaptation, Preset Header Removal (`None`/`null`), Chrome `Accept-Encoding` & Dynamic UA Inference
+- **Fetch-Mode-Aware Default Headers (`src/lib.rs`, `src/h3_transport.rs`, `python/http_tls/requests.py`):**
+  - Adapted preset default headers across HTTP/1.1, HTTP/2, HTTP/3, TCP ECH, cookie redirects, and C-ABI without changing TLS JA3/JA4, ALPN, HTTP/2 framing, `sec-ch-ua` GREASE, or `header_order`.
+  - `fetch_mode="navigate"` (default document navigation) keeps `upgrade-insecure-requests: 1`, `sec-fetch-user: ?1`, `sec-fetch-mode: navigate`, `sec-fetch-dest: document`, `accept: text/html,...`, and `priority: u=0, i`.
+  - `fetch_mode="xhr" | "cors" | "fetch" | "api" | "same-origin" | "no-cors"` — or manually passing `sec-fetch-mode != navigate` / non-document `sec-fetch-dest` (e.g. `empty`) — strips `upgrade-insecure-requests` and `sec-fetch-user`, switches default `accept: */*` and `priority: u=1, i`, and keeps `sec-fetch-*` coherent.
+- **Explicit Preset/Session Header Removal (`src/lib.rs`, `src/ffi.rs`, `python/http_tls/models.py`, `python/http_tls/requests.py`):**
+  - Passing `None` in Python `headers={...}` (or `null` in C-ABI JSON `"headers"`) omits preset/session headers cleanly from the wire while preserving `header_order` for remaining headers.
+  - Passing `headers={"accept-encoding": None}` also disables `tower-http` auto-insertion (`gzip`/`brotli`/`deflate`/`zstd`) for that request.
+- **Standard Chrome `Accept-Encoding` (`Cargo.toml`):**
+  - Enabled `wreq-util` `emulation-compression` feature so browser presets emit canonical `accept-encoding: gzip, deflate, br, zstd` instead of `tower-http`'s reversed `zstd,gzip,deflate,br`.
+- **Dynamic Browser Version Inference (`python/http_tls/solvers.py`):**
+  - Updated `infer_impersonate_from_user_agent()` to return dynamic `chrome_<major>` (>149), `edge_<major>` (>148), and `firefox_<major>` (>151) presets with OS suffixes, matching `Session(impersonate=...)`'s dynamic GREASE generation.
+- **Docs, Banner & Tests (`README.md`, `docs/`, `docs/assets/banner.jpg`, `src/lib.rs`, `tests/test_http_tls.py`):**
+  - Updated banner to `v1.4.7`, documented `fetch_mode`, `None`/`null` header removal, and dynamic UA inference across Python and C-ABI docs, and added Rust + live wire-header regression tests.
+
 ## [1.4.6] - 2026-12-18
 
 ### Full-Stack Multithreading, Multiprocessing & Fork-Safety Hardening (Zero Breaking API Changes)

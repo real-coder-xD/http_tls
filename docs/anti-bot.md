@@ -5,10 +5,11 @@ import http_tls
 from http_tls import BestDriverSolver
 
 # Reuse Playwright storage_state.json with automatic Rust TLS/H2 preset alignment
+# (infer_impersonate_from_user_agent supports dynamic Chrome/Edge/Firefox versions e.g. Chrome/159 -> chrome_159)
 with http_tls.Session(
     storage_state="state.json",
     auto_referer=True,
-    fetch_mode="same-origin",
+    fetch_mode="same-origin",  # Strips upgrade-insecure-requests & sec-fetch-user; uses accept: */*, priority: u=1, i
 ) as s:
     r = s.get("https://protected.example.com/api")
     s.save_storage_state("state.json")

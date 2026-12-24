@@ -324,6 +324,30 @@ fn str_map_pairs(v: Option<&Value>) -> CoreResult<Vec<(String, String)>> {
     Ok(out)
 }
 
+type JsonHeaderPairs = (Vec<(String, String)>, Vec<String>);
+
+fn header_map_pairs(v: Option<&Value>) -> CoreResult<JsonHeaderPairs> {
+    let Some(val) = v else {
+        return Ok((Vec::new(), Vec::new()));
+    };
+    if val.is_null() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let obj = val
+        .as_object()
+        .ok_or_else(|| CoreError::value("Expected a JSON object for headers map"))?;
+    let mut set_hdrs = Vec::with_capacity(obj.len());
+    let mut removed = Vec::new();
+    for (k, v) in obj {
+        match v {
+            Value::Null => removed.push(k.clone()),
+            Value::String(s) => set_hdrs.push((k.clone(), s.clone())),
+            other => set_hdrs.push((k.clone(), other.to_string())),
+        }
+    }
+    Ok((set_hdrs, removed))
+}
+
 fn opt_string(obj: &Map<String, Value>, key: &str) -> Option<String> {
     obj.get(key)
         .and_then(Value::as_str)
@@ -390,7 +414,7 @@ fn parse_session_config_json(obj: &Map<String, Value>) -> CoreResult<SessionConf
         .min(100) as usize;
     let verify_ssl = opt_bool_alias(obj, "verify", "verify_ssl").unwrap_or(true);
     let proxy = opt_string(obj, "proxy");
-    let headers = str_map_pairs(obj.get("headers"))?;
+    let (headers, removed_headers) = header_map_pairs(obj.get("headers"))?;
     let header_order = opt_str_vec(obj, "header_order")?;
 
     let ca_bundle = load_pem_bytes(
@@ -466,6 +490,7 @@ fn parse_session_config_json(obj: &Map<String, Value>) -> CoreResult<SessionConf
         verify_ssl,
         proxy,
         headers,
+        removed_headers,
         ca_bundle,
         client_cert,
         client_key,
@@ -551,7 +576,7 @@ fn parse_request_input_json(obj: &Map<String, Value>) -> CoreResult<(RequestInpu
     let url = opt_string(obj, "url")
         .ok_or_else(|| CoreError::value("Request JSON missing required field 'url'"))?;
     let params = str_map_pairs(obj.get("params"))?;
-    let mut headers = str_map_pairs(obj.get("headers"))?;
+    let (mut headers, removed_headers) = header_map_pairs(obj.get("headers"))?;
     let cookies = str_map_pairs(obj.get("cookies"))?;
 
     let mut files = parse_files_json(obj.get("files"))?;
@@ -616,6 +641,8 @@ fn parse_request_input_json(obj: &Map<String, Value>) -> CoreResult<(RequestInpu
         url,
         params,
         headers,
+        removed_headers,
+        fetch_mode: opt_string(obj, "fetch_mode"),
         cookies,
         data,
         json: json_body,

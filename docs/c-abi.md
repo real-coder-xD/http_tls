@@ -121,8 +121,12 @@ You may pass `"session_id"` (reuses cookies, H2/H3 pools, ECH & TLS 1.3 ticket c
   "session_id": "s-1-abcd1234",
   "method": "POST",
   "url": "https://api.example.com/v1/submit",
+  "fetch_mode": "xhr",
   "params": { "lang": "vi" },
-  "headers": { "Authorization": "Bearer token" },
+  "headers": {
+    "Authorization": "Bearer token",
+    "upgrade-insecure-requests": null
+  },
   "cookies": { "csrf": "xyz" },
   "json": { "item": 42 },
   "timeout": 15.0,
@@ -130,6 +134,9 @@ You may pass `"session_id"` (reuses cookies, H2/H3 pools, ECH & TLS 1.3 ticket c
   "return_body_base64": false
 }
 ```
+
+- `"fetch_mode"` (optional): `"navigate"` (default document navigation headers) or `"xhr"` / `"cors"` / `"fetch"` / `"api"` / `"same-origin"` / `"no-cors"` (strips `upgrade-insecure-requests` & `sec-fetch-user`, sets default `accept: */*` and `priority: u=1, i`). Passing `"sec-fetch-mode": "cors"` or `"sec-fetch-dest": "empty"` in `"headers"` activates the same cleanup automatically.
+- Setting any header value to `null` inside `"headers"` removes that preset/session default header completely from the wire while preserving `header_order` for remaining headers.
 
 **Body modes** (pick one):
 - `"json"`: JSON object/array/primitive or raw JSON string (automatically sets `Content-Type: application/json` unless you provide a custom `Content-Type` header).

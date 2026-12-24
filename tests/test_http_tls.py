@@ -64,6 +64,15 @@ class _Handler(BaseHTTPRequestHandler):
                     ("Location", "/echo"),
                 ],
             )
+        elif p.startswith("/wire_headers"):
+            raw_order = [line.split(":", 1)[0] for line in str(self.headers).splitlines() if ":" in line]
+            hdr_map = {k.lower(): v for k, v in self.headers.items()}
+            payload = {
+                "method": "GET",
+                "headers": hdr_map,
+                "header_order": raw_order,
+            }
+            self._send(200, json.dumps(payload).encode(), [("Content-Type", "application/json")])
         elif p.startswith("/echo"):
             raw_order = [line.split(":", 1)[0] for line in str(self.headers).splitlines() if ":" in line]
             payload = {
@@ -155,6 +164,19 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(200, b"")
 
     def do_POST(self):
+        if self.path.startswith("/wire_headers"):
+            length = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(length) if length > 0 else b""
+            raw_order = [line.split(":", 1)[0] for line in str(self.headers).splitlines() if ":" in line]
+            hdr_map = {k.lower(): v for k, v in self.headers.items()}
+            payload = {
+                "method": "POST",
+                "headers": hdr_map,
+                "header_order": raw_order,
+                "body": body.decode("utf-8", errors="replace"),
+            }
+            self._send(200, json.dumps(payload).encode(), [("Content-Type", "application/json")])
+            return
         if self.path == "/flaky_upload":
             length = int(self.headers.get("Content-Length", "0"))
             body = self.rfile.read(length) if length > 0 else b""
@@ -1883,6 +1905,124 @@ def test_real_network_proxy_pool_and_ws_heartbeat_reconnect():
         stop_ws.set()
         lsock.close()
         acc_t.join(timeout=1.0)
+
+
+def test_chrome_fetch_mode_wire_headers_none_removal_and_dynamic_ua(http_server):
+    """Verify W3C Fetch Metadata defaults, None header removal, Accept-Encoding, and dynamic Chrome UA inference."""
+    from http_tls.solvers import infer_impersonate_from_user_agent
+
+    base, _ = http_server
+
+    # 1. infer_impersonate_from_user_agent supports dynamic versions newer than verified tables
+    assert infer_impersonate_from_user_agent(
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
+    ) == "chrome_159"
+    assert infer_impersonate_from_user_agent(
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
+    ) == "chrome_159_macos"
+    assert infer_impersonate_from_user_agent(
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
+    ) == "chrome_159_linux"
+    assert infer_impersonate_from_user_agent(
+        "Mozilla/5.0 (Linux; Android 14; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Mobile Safari/537.36"
+    ) == "chrome_159_android"
+    assert infer_impersonate_from_user_agent(
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/160.0.0.0 Safari/537.36 Edg/160.0.0.0"
+    ) == "edge_160"
+    assert infer_impersonate_from_user_agent(
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:160.0) Gecko/20100101 Firefox/160.0"
+    ) == "firefox_160"
+
+    # 2. Navigate default vs XHR/CORS fetch_mode vs manual Fetch Metadata vs None removal on real wire
+    with Session(impersonate="chrome_159") as s:
+        r_nav = s.get(f"{base}/wire_headers")
+        nav_h = r_nav.json()["headers"]
+        assert "Chrome/159.0.0.0" in nav_h["user-agent"]
+        assert '"Google Chrome";v="159"' in nav_h["sec-ch-ua"]
+        assert nav_h["upgrade-insecure-requests"] == "1"
+        assert nav_h["sec-fetch-user"] == "?1"
+        assert nav_h["sec-fetch-mode"] == "navigate"
+        assert nav_h["sec-fetch-dest"] == "document"
+        assert nav_h["priority"] == "u=0, i"
+        assert nav_h["accept"].startswith("text/html")
+        assert nav_h["accept-encoding"] == "gzip, deflate, br, zstd"
+
+        # XHR / fetch / cors modes strip upgrade-insecure-requests & sec-fetch-user, update accept & priority
+        for mode in ("xhr", "cors", "fetch"):
+            r_api = s.post(f"{base}/wire_headers", json={"q": 1}, fetch_mode=mode)
+            api_h = r_api.json()["headers"]
+            assert "upgrade-insecure-requests" not in api_h
+            assert "sec-fetch-user" not in api_h
+            assert api_h["sec-fetch-mode"] == "cors"
+            assert api_h["sec-fetch-dest"] == "empty"
+            assert api_h["accept"] == "*/*"
+            assert api_h["priority"] == "u=1, i"
+            assert api_h["accept-encoding"] == "gzip, deflate, br, zstd"
+            assert api_h["content-type"] == "application/json"
+
+        # Manual sec-fetch-mode: cors / sec-fetch-dest: empty without fetch_mode triggers same cleanup
+        r_manual = s.post(
+            f"{base}/wire_headers",
+            json={"op": "graphql"},
+            headers={"sec-fetch-mode": "cors", "sec-fetch-dest": "empty"},
+        )
+        man_h = r_manual.json()["headers"]
+        assert "upgrade-insecure-requests" not in man_h
+        assert "sec-fetch-user" not in man_h
+        assert man_h["sec-fetch-mode"] == "cors"
+        assert man_h["sec-fetch-dest"] == "empty"
+        assert man_h["accept"] == "*/*"
+        assert man_h["priority"] == "u=1, i"
+        assert man_h["accept-encoding"] == "gzip, deflate, br, zstd"
+
+        # Explicit None removes preset headers while preserving header_order for remaining headers
+        order = ["user-agent", "accept", "sec-fetch-mode", "accept-encoding"]
+        r_del = s.get(
+            f"{base}/wire_headers",
+            headers={"upgrade-insecure-requests": None, "sec-fetch-user": None},
+            header_order=order,
+        )
+        del_j = r_del.json()
+        del_h = del_j["headers"]
+        assert "upgrade-insecure-requests" not in del_h
+        assert "sec-fetch-user" not in del_h
+        wire_lower = [k.lower() for k in del_j["header_order"]]
+        assert wire_lower.index("user-agent") < wire_lower.index("accept") < wire_lower.index("sec-fetch-mode") < wire_lower.index("accept-encoding")
+
+        # Explicit None on accept-encoding omits it completely instead of tower-http injecting a default
+        r_no_ae = s.get(f"{base}/wire_headers", headers={"accept-encoding": None})
+        assert "accept-encoding" not in r_no_ae.json()["headers"]
+
+        # Gzip decompression still works with standard Chrome Accept-Encoding
+        r_gz = s.get(f"{base}/gzip")
+        assert r_gz.text == "compressed-gzip-payload-ok"
+
+        # gather() propagates fetch_mode & None header removal
+        g_resps = s.gather(
+            [
+                {"method": "POST", "url": f"{base}/wire_headers", "json": {"g": 1}, "fetch_mode": "xhr"},
+                {"method": "GET", "url": f"{base}/wire_headers", "headers": {"upgrade-insecure-requests": None}},
+            ]
+        )
+        g0 = g_resps[0].json()["headers"]
+        assert "upgrade-insecure-requests" not in g0 and "sec-fetch-user" not in g0
+        assert g0["accept"] == "*/*" and g0["priority"] == "u=1, i"
+        g1 = g_resps[1].json()["headers"]
+        assert "upgrade-insecure-requests" not in g1
+
+    # 3. AsyncSession parity
+    async def _run_async():
+        async with AsyncSession(impersonate="chrome_159") as asym:
+            r_a = await asym.post(f"{base}/wire_headers", json={"a": 1}, fetch_mode="xhr")
+            ah = r_a.json()["headers"]
+            assert "upgrade-insecure-requests" not in ah
+            assert "sec-fetch-user" not in ah
+            assert ah["accept"] == "*/*"
+            assert ah["priority"] == "u=1, i"
+            assert ah["accept-encoding"] == "gzip, deflate, br, zstd"
+
+    asyncio.run(_run_async())
+
 
 
 

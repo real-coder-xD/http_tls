@@ -1,6 +1,6 @@
 [package]
 name = "http_tls"
-version = "1.4.6"
+version = "1.4.7"
 edition = "2021"
 description = "Rust native BoringSSL TLS & HTTP/2 browser-impersonating core for http_tls"
 license = "MIT"
@@ -36,7 +36,7 @@ wreq = { version = "0.16.4", features = [
     "ws",
     "charset"
 ] }
-wreq-util = "0.2.1"
+wreq-util = { version = "0.2.1", features = ["emulation", "emulation-compression"] }
 futures-util = "0.3"
 bytes = "1"
 encoding_rs = "0.8"
