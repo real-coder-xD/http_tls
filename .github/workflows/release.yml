@@ -11,6 +11,10 @@ permissions:
   contents: write
   id-token: write
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
 jobs:
   lint:
     name: Static Quality Gates (Clippy + Typing)
@@ -77,12 +81,12 @@ jobs:
             target: aarch64-unknown-linux-gnu
             manylinux: 2_28
             run_tests: true
-          # macOS Apple Silicon + Intel (single runner: avoids 4-way macOS runner contention)
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
-            extra_target: x86_64-apple-darwin
-            label: aarch64 + x86_64
+          # macOS Intel + Apple Silicon (uses x86_64 Intel runner to avoid macOS arm64 runner capacity outages)
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            rust_targets: x86_64-apple-darwin,aarch64-apple-darwin
+            extra_target: aarch64-apple-darwin
+            label: x86_64 + aarch64
             run_tests: true
 
     steps:
@@ -145,6 +149,8 @@ jobs:
       - name: Build extra cross-compiled wheel (${{ matrix.extra_target }})
         if: ${{ matrix.extra_target != '' }}
         uses: PyO3/maturin-action@v1
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '11.0'
         with:
           target: ${{ matrix.extra_target }}
           args: --release --out dist
@@ -219,13 +225,13 @@ jobs:
           cargo build --release --manifest-path ffi/Cargo.toml --target x86_64-apple-darwin --target-dir target
           cp "target/x86_64-apple-darwin/release/libhttp_tls.dylib" "capi-dist/libhttp_tls-macos-x86_64.dylib"
           ! otool -L "capi-dist/libhttp_tls-macos-x86_64.dylib" | grep -i python
-          HTTP_TLS_FFI_LIB="capi-dist/libhttp_tls-macos-aarch64.dylib" python -m pytest -v tests/test_ffi_capi.py
+          HTTP_TLS_FFI_LIB="capi-dist/libhttp_tls-macos-x86_64.dylib" python -m pytest -v tests/test_ffi_capi.py
 
       - name: Upload macOS C-ABI artifacts
         if: ${{ runner.os == 'macOS' && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch') }}
         uses: actions/upload-artifact@v4
         with:
-          name: capi-aarch64-apple-darwin
+          name: capi-x86_64-apple-darwin
           path: capi-dist
 
   build-capi:
