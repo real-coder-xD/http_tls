@@ -18,6 +18,7 @@ import datetime as _dt
 from enum import Enum
 import inspect
 import json as _json
+import logging
 import os
 import random as _random
 import re
@@ -28,6 +29,8 @@ from urllib.parse import urlencode, urljoin, urlparse
 
 from http_tls import challenge as _challenge
 from http_tls.auth import AuthBase, BasicAuth, BearerAuth, DigestAuth
+
+logger = logging.getLogger(__name__)
 from http_tls.exceptions import (
     ConnectTimeout,
     ConnectionError,
@@ -1059,7 +1062,7 @@ class Cookies(dict):
 
 class _OkDescriptor:
     def __init__(self, is_ok: bool):
-        self._is_ok = bool(is_ok)
+        self._is_ok = is_ok
 
     def __bool__(self) -> bool:
         return self._is_ok
@@ -1258,8 +1261,8 @@ class Response:
                             self._active_async_stream = None
                     try:
                         stream.close()
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.debug("Failed to close sync stream: %s", exc)
                     self.close()
                 return
             raise RuntimeError("The content for this response was already consumed")
@@ -1341,8 +1344,8 @@ class Response:
             if stream is not None:
                 try:
                     await stream.aclose()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("Failed to close async stream: %s", exc)
             await self.aclose()
 
     async def aiter_lines(self) -> AsyncIterator[str]:
@@ -1434,13 +1437,13 @@ class Response:
         if target is not None:
             try:
                 target.close()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Failed to close sync response stream: %s", exc)
         if closer is not None:
             try:
                 closer()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Failed to run sync stream closer: %s", exc)
 
     async def aclose(self) -> None:
         with self._state_lock:
@@ -1451,13 +1454,13 @@ class Response:
         if target is not None:
             try:
                 await target.aclose()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Failed to close async response stream: %s", exc)
         if closer is not None:
             try:
                 closer()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Failed to run async stream closer: %s", exc)
 
     @property
     def ok(self) -> _OkDescriptor:
@@ -1683,8 +1686,8 @@ class Response:
                     if pk.strip().lower() == "ma":
                         try:
                             ma_val = int(pv.strip().strip('"'))
-                        except ValueError:
-                            pass
+                        except ValueError as exc:
+                            logger.debug("Invalid Alt-Svc ma value %r: %s", pv, exc)
             # RFC 7838 §3: earlier valid entries have higher priority; allow a later valid entry
             # to replace an earlier expired/revoked (`ma <= 0`) entry for the same protocol.
             prev_entry = entries.get(p_clean)
@@ -1972,8 +1975,8 @@ class WebSocket:
         self._ws = native
         self._connector = connector
         self._heartbeat = float(heartbeat) if (heartbeat is not None and heartbeat > 0) else None
-        self._auto_reconnect = bool(auto_reconnect and connector is not None)
-        self._max_reconnects = max(0, int(max_reconnects))
+        self._auto_reconnect = auto_reconnect and connector is not None
+        self._max_reconnects = max(0, max_reconnects)
         self._reconnect_delay = max(0.05, float(reconnect_delay))
         self._closed = False
         self._stop_hb = _threading.Event()
@@ -1996,8 +1999,8 @@ class WebSocket:
             while not self._stop_hb.wait(interval):
                 if self._closed:
                     break
+                cur_ws = self._ws
                 try:
-                    cur_ws = self._ws
                     cur_ws.ping(b"")
                 except Exception:
                     if not self._auto_reconnect or self._closed:
@@ -2025,8 +2028,8 @@ class WebSocket:
             old_ws = self._ws
         try:
             old_ws.close(1000, "")
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Failed to close previous WebSocket during reconnect: %s", exc)
         native = self._connector()
         with self._state_lock:
             if not allow_if_closed and self._closed:
@@ -2040,8 +2043,8 @@ class WebSocket:
             # `close()` ran concurrently while reconnecting; close and discard instead of resurrecting.
             try:
                 native.close(1000, "")
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Failed to discard reconnected WebSocket after close: %s", exc)
             return False
         return True
 
@@ -2140,8 +2143,8 @@ class WebSocket:
         self._stop_hb.set()
         try:
             cur_ws.close(code, reason)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Failed to close WebSocket: %s", exc)
         hb = self._hb_thread
         if hb is not None and hb.is_alive() and _threading.current_thread() is not hb:
             hb.join(timeout=1.0)
@@ -2173,8 +2176,8 @@ class AsyncWebSocket:
         self._ws = native
         self._connector = connector
         self._heartbeat = float(heartbeat) if (heartbeat is not None and heartbeat > 0) else None
-        self._auto_reconnect = bool(auto_reconnect and connector is not None)
-        self._max_reconnects = max(0, int(max_reconnects))
+        self._auto_reconnect = auto_reconnect and connector is not None
+        self._max_reconnects = max(0, max_reconnects)
         self._reconnect_delay = max(0.05, float(reconnect_delay))
         self._closed = False
         self._hb_task: Optional[asyncio.Task[None]] = None
@@ -2204,8 +2207,8 @@ class AsyncWebSocket:
                     await asyncio.sleep(interval)
                     if self._closed:
                         break
+                    cur_ws = self._ws
                     try:
-                        cur_ws = self._ws
                         await cur_ws.aping(b"")
                     except Exception:
                         if not self._auto_reconnect or self._closed:
@@ -2232,15 +2235,15 @@ class AsyncWebSocket:
             return False
         try:
             await self._ws.aclose(1000, "")
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Failed to close previous AsyncWebSocket during reconnect: %s", exc)
         native = await self._connector()
         if not allow_if_closed and self._closed:
             # `close()` ran concurrently while reconnecting; close and discard instead of resurrecting.
             try:
                 await native.aclose(1000, "")
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Failed to discard reconnected AsyncWebSocket after close: %s", exc)
             return False
         self._closed = False
         self._apply_native(native)
@@ -2288,8 +2291,8 @@ class AsyncWebSocket:
                     await asyncio.wait_for(close_ev.wait(), timeout=delay)
                     # `close()` fired during backoff wait; abort immediately.
                     return False
-                except asyncio.TimeoutError:
-                    pass
+                except asyncio.TimeoutError as exc:
+                    logger.debug("AsyncWebSocket reconnect backoff elapsed: %s", exc)
                 if self._closed:
                     return False
                 try:
@@ -2366,19 +2369,19 @@ class AsyncWebSocket:
         if self._close_event is not None:
             try:
                 self._close_event.set()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Failed to signal AsyncWebSocket close event: %s", exc)
         if self._hb_task is not None:
             self._hb_task.cancel()
             try:
                 await self._hb_task
-            except BaseException:
-                pass
+            except BaseException as exc:
+                logger.debug("AsyncWebSocket heartbeat task ended during close: %s", exc)
             self._hb_task = None
         try:
             await self._ws.aclose(code, reason)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Failed to close AsyncWebSocket: %s", exc)
 
     async def __aenter__(self) -> "AsyncWebSocket":
         return self

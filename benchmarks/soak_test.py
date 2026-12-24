@@ -13,11 +13,14 @@ from __future__ import annotations
 import argparse
 import asyncio
 import gc
+import logging
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 import threading
 import time
 import tracemalloc
+
+logger = logging.getLogger(__name__)
 
 import http_tls
 
@@ -67,8 +70,8 @@ def _rss_mb() -> float:
             hproc = kernel32.GetCurrentProcess()
             if psapi.GetProcessMemoryInfo(hproc, ctypes.byref(pmc), pmc.cb):
                 return pmc.WorkingSetSize / (1024.0 * 1024.0)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Windows RSS query failed: %s", exc)
     try:
         import resource
 
@@ -79,8 +82,8 @@ def _rss_mb() -> float:
             uname_fn = getattr(os, "uname", None)
             is_darwin = uname_fn is not None and uname_fn().sysname == "Darwin"
             return usage / (1024.0 * 1024.0) if is_darwin else usage / 1024.0
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("POSIX RSS query failed: %s", exc)
     return 0.0
 
 

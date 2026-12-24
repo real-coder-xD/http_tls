@@ -24,10 +24,13 @@ import asyncio
 from collections import OrderedDict
 from concurrent.futures import Future as _ConcurrentFuture, ThreadPoolExecutor as _ThreadPoolExecutor
 import json as _json
+import logging
 import os
 import re
 import threading
 import time as _time
+
+logger = logging.getLogger(__name__)
 from typing import Any, Callable, Coroutine, Dict, Iterable, List, Optional, Sequence, Tuple
 from urllib.parse import unquote, urlparse
 
@@ -230,8 +233,8 @@ class _BackgroundLoopRunner:
         try:
             if asyncio.get_running_loop() is loop:
                 return await coro
-        except RuntimeError:
-            pass
+        except RuntimeError as exc:
+            logger.debug("No running event loop in caller thread: %s", exc)
         fut = asyncio.run_coroutine_threadsafe(coro, loop)
         return await asyncio.wrap_future(fut)
 
@@ -417,8 +420,8 @@ class _SingleflightCoordinator:
                         waiter_fut.set_exception(exc)
                 try:
                     loop.call_soon_threadsafe(_deliver)
-                except RuntimeError:
-                    pass
+                except RuntimeError as exc:
+                    logger.debug("Caller event loop closed before delivering solver result: %s", exc)
 
             leader_fut.add_done_callback(_propagate)
             res = await asyncio.wait_for(waiter_fut, timeout=timeout + 15.0)
@@ -564,8 +567,8 @@ async def _try_click_turnstile_best_driver(tab: Any) -> bool:
                     if el is not None:
                         await el.click()
                         return True
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("BestDriver Turnstile iframe click failed: %s", exc)
 
     for sel in _TURNSTILE_CONTAINER_SELECTORS:
         try:
@@ -579,8 +582,8 @@ async def _try_click_turnstile_best_driver(tab: Any) -> bool:
                     cy = float(rect.get("y", 0.0)) + h * 0.5
                     await tab.mouse_click(cx, cy)
                     return True
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("BestDriver Turnstile fallback mouse click failed: %s", exc)
     return False
 
 
@@ -595,8 +598,8 @@ def _try_click_turnstile_playwright(page: Any) -> bool:
                     if loc.count() > 0:
                         loc.click(timeout=1000)
                         return True
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Playwright Turnstile iframe click failed: %s", exc)
 
     for sel in _TURNSTILE_CONTAINER_SELECTORS:
         try:
@@ -609,8 +612,8 @@ def _try_click_turnstile_playwright(page: Any) -> bool:
                     page.mouse.move(cx, cy, steps=10)
                     page.mouse.click(cx, cy)
                     return True
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Playwright Turnstile fallback mouse click failed: %s", exc)
     return False
 
 
@@ -657,8 +660,8 @@ async def _open_isolated_cdp_proxy_context(browser: Any, url: str, proxy_server:
         if ctx_id is not None:
             try:
                 await main_tab.send("Target.disposeBrowserContext", {"browserContextId": ctx_id})
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Failed to dispose CDP browser context %s: %s", ctx_id, exc)
         raise
 
 
@@ -779,8 +782,8 @@ class BestDriverSolver:
 
         try:
             cookies = await tab.get_cookies([url])
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Failed to read cookies from BestDriver tab: %s", exc)
         inferred = infer_impersonate_from_user_agent(ua_str or "")
         return {
             "cookies": list(cookies),
@@ -815,15 +818,15 @@ class BestDriverSolver:
             self._warm_browsers.pop(proxy_key, None)
             try:
                 await existing.stop()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Failed to stop stale warm BestDriver browser: %s", exc)
 
         while len(self._warm_browsers) >= self.max_warm_browsers:
             _old_key, old_b = self._warm_browsers.popitem(last=False)
             try:
                 await old_b.stop()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Failed to stop evicted warm BestDriver browser: %s", exc)
 
         browser = await best_driver_mod.start(
             headless=self.headless,
@@ -858,14 +861,14 @@ class BestDriverSolver:
                 finally:
                     try:
                         await tab.close()
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.debug("Failed to close BestDriver tab: %s", exc)
                     if ctx_id is not None:
                         try:
                             main_tab = await browser.main_tab()
                             await main_tab.send("Target.disposeBrowserContext", {"browserContextId": ctx_id})
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            logger.debug("Failed to dispose CDP browser context %s: %s", ctx_id, exc)
 
         async with await best_driver.start(
             headless=self.headless,
@@ -913,8 +916,8 @@ class BestDriverSolver:
         for b in browsers:
             try:
                 await b.stop()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Failed to stop warm BestDriver browser on close: %s", exc)
 
     async def aclose(self) -> None:
         """Close all warm browser instances when `keep_warm=True` was used."""
@@ -1074,8 +1077,8 @@ class PlaywrightSolver:
 
             try:
                 cookies = ctx.cookies([url])
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Failed to read cookies from Playwright context: %s", exc)
             return {
                 "cookies": list(cookies),
                 "user_agent": ua_str,
@@ -1087,8 +1090,8 @@ class PlaywrightSolver:
         finally:
             try:
                 ctx.close()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Failed to close Playwright context: %s", exc)
 
     def _ensure_warm_browser_on_worker(self, sync_playwright_fn: Any, need_proxy: bool) -> Any:
         if self._pw is None:
@@ -1121,14 +1124,14 @@ class PlaywrightSolver:
             if b is not None:
                 try:
                     b.close()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("Failed to close Playwright browser: %s", exc)
                 setattr(self, attr, None)
         if self._pw is not None:
             try:
                 self._pw.stop()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Failed to stop Playwright runtime: %s", exc)
             self._pw = None
             self._pw_ctx_mgr = None
 
@@ -1180,8 +1183,8 @@ class PlaywrightSolver:
             if exec_ref is not None:
                 try:
                     exec_ref.submit(self._close_warm_on_worker).result(timeout=10.0)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("Failed to close warm Playwright browser on worker: %s", exc)
                 exec_ref.shutdown(wait=False)
             else:
                 self._close_warm_on_worker()

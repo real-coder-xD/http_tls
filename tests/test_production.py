@@ -6,10 +6,13 @@ import asyncio
 import gc
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import logging
 import threading
 import tracemalloc
 
 import pytest
+
+logger = logging.getLogger(__name__)
 
 import http_tls
 from http_tls import (
@@ -66,8 +69,8 @@ class _FastHandler(BaseHTTPRequestHandler):
                 for _ in range(16):
                     self.wfile.write(chunk)
                     self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError, OSError):
-                pass
+            except (BrokenPipeError, ConnectionResetError, OSError) as exc:
+                logger.debug("Test stream handler write closed: %s", exc)
         elif self.path.startswith("/cookie"):
             body = b"ok"
             self.send_response(200)
@@ -385,8 +388,8 @@ def test_live_custom_akamai_h2_wire_mutation():
                 assert h2_fp.endswith("|m,s,a,p"), f"Expected custom pseudo order m,s,a,p, got {h2_fp}"
                 assert "4:2097152" in h2_fp, f"Expected custom window 4:2097152, got {h2_fp}"
                 return
-        except http_tls.RequestException:
-            pass
+        except http_tls.RequestException as exc:
+            logger.debug("tls.peet.ws unavailable, falling back to Cloudflare: %s", exc)
         # Fallback live HTTP/2 verification against Cloudflare if tls.peet.ws is temporarily unreachable
         cf = s.get("https://www.cloudflare.com/cdn-cgi/trace", timeout=10)
         assert cf.status_code == 200
@@ -749,15 +752,15 @@ def _start_local_socks5_server(
                 return
 
             conn.sendall(b"\x05\x07\x00\x01\x00\x00\x00\x00\x00\x00")
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Local SOCKS5 test server handler error: %s", exc)
         finally:
             for s in (udp_client_sock, udp_upstream_sock, conn):
                 if s is not None:
                     try:
                         s.close()
-                    except OSError:
-                        pass
+                    except OSError as exc:
+                        logger.debug("Local SOCKS5 socket close error: %s", exc)
 
     def _accept_loop() -> None:
         while not stop_event.is_set():
@@ -776,8 +779,8 @@ def _start_local_socks5_server(
         stop_event.set()
         try:
             srv.close()
-        except OSError:
-            pass
+        except OSError as exc:
+            logger.debug("Local SOCKS5 listener close error: %s", exc)
         t.join(timeout=1.0)
 
     return port, stats, _shutdown

@@ -14,6 +14,7 @@ from contextlib import asynccontextmanager, contextmanager
 import datetime as _dt
 import inspect
 import json as _json
+import logging
 import os
 import random as _random
 import tempfile as _tempfile
@@ -24,6 +25,8 @@ from urllib.parse import urlencode, urljoin, urlparse, urlunparse
 
 from http_tls import challenge as _challenge
 from http_tls.auth import AuthBase, BasicAuth, BearerAuth, DigestAuth
+
+logger = logging.getLogger(__name__)
 from http_tls.exceptions import (
     ConnectTimeout,
     ConnectionError,
@@ -109,8 +112,8 @@ def _atomic_write_json(path: Union[str, os.PathLike[str]], payload: Any) -> None
         if tmp_path:
             try:
                 os.unlink(tmp_path)
-            except OSError:
-                pass
+            except OSError as exc:
+                logger.debug("Failed to remove temporary file %s: %s", tmp_path, exc)
 
 
 class Session:
@@ -517,7 +520,7 @@ class Session:
 
     def load_storage_state(
         self,
-        state: Union[str, Dict[str, Any]],
+        state: Union[str, os.PathLike[Any], Dict[str, Any]],
         sync_impersonate: bool = True,
     ) -> Dict[str, Any]:
         """Load Playwright / Camoufox / solver `storage_state.json` into this Session.
@@ -775,7 +778,7 @@ class Session:
         if include_session and session_params:
             for k, v in session_params.items():
                 if v is not None:
-                    pairs.append((str(k), v))
+                    pairs.append((k, v))
         if req_params:
             if isinstance(req_params, dict):
                 # Request dict keys override session dict keys of the same name
@@ -1051,9 +1054,9 @@ class Session:
                 for k, v in data.items():
                     if isinstance(v, (list, tuple)):
                         for elem in v:
-                            mp_files.append((str(k), None, str(elem).encode("utf-8"), None))
+                            mp_files.append((k, None, str(elem).encode("utf-8"), None))
                     elif v is not None:
-                        mp_files.append((str(k), None, str(v).encode("utf-8"), None))
+                        mp_files.append((k, None, str(v).encode("utf-8"), None))
             elif isinstance(data, (list, tuple)):
                 for pair in data:
                     if isinstance(pair, (list, tuple)) and len(pair) == 2 and pair[1] is not None:
@@ -1269,8 +1272,8 @@ class Session:
                                     k: v for k, v in req_headers.items()
                                     if k.lower() != "user-agent" and not k.lower().startswith("sec-ch-ua")
                                 }
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            logger.debug("Sync challenge solve failed: %s", exc)
                     _time.sleep(self._backoff_delay(attempt))
                     continue
                 break
@@ -1371,8 +1374,8 @@ class Session:
                                     k: v for k, v in req_headers.items()
                                     if k.lower() != "user-agent" and not k.lower().startswith("sec-ch-ua")
                                 }
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            logger.debug("Sync challenge solve failed: %s", exc)
                     _time.sleep(self._backoff_delay(attempt))
                     continue
                 break
@@ -1471,8 +1474,8 @@ class Session:
             try:
                 for c in source or ():
                     got[c.name] = c.value
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Failed to collect cookies from jar: %s", exc)
         self._store_response_cookies_scoped(got, str(r.url) or url)
         common: Dict[str, Any] = dict(
             status_code=r.status_code,
@@ -1785,7 +1788,7 @@ class AsyncSession:
 
     def load_storage_state(
         self,
-        state: Union[str, Dict[str, Any]],
+        state: Union[str, os.PathLike[Any], Dict[str, Any]],
         sync_impersonate: bool = True,
     ) -> Dict[str, Any]:
         return self._sync_session.load_storage_state(state, sync_impersonate=sync_impersonate)
@@ -1913,8 +1916,8 @@ class AsyncSession:
                                     k: v for k, v in req_headers.items()
                                     if k.lower() != "user-agent" and not k.lower().startswith("sec-ch-ua")
                                 }
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            logger.debug("Async challenge solve failed: %s", exc)
                     await asyncio.sleep(s._backoff_delay(attempt))
                     continue
                 break
@@ -2012,8 +2015,8 @@ class AsyncSession:
                                     k: v for k, v in req_headers.items()
                                     if k.lower() != "user-agent" and not k.lower().startswith("sec-ch-ua")
                                 }
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            logger.debug("Async challenge solve failed: %s", exc)
                     await asyncio.sleep(s._backoff_delay(attempt))
                     continue
                 break

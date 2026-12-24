@@ -5,10 +5,13 @@ from __future__ import annotations
 
 import argparse
 import json as _json
+import logging
 import sys
 from typing import Any, Dict, List, Optional, Sequence
 
 import http_tls
+
+logger = logging.getLogger(__name__)
 
 
 def _parse_headers(raw_headers: Sequence[str]) -> Dict[str, str]:
@@ -72,8 +75,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         try:
             sys.stdout.reconfigure(encoding="utf-8")
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("stdout reconfigure failed: %s", exc)
 
     parser = build_parser()
     args = parser.parse_args(argv)

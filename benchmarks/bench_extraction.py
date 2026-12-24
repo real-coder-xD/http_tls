@@ -5,12 +5,15 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import re
 import statistics
 import time
 from typing import Any, Callable, Dict, List
 
 import http_tls
+
+logger = logging.getLogger(__name__)
 
 
 def build_dataset(num_cards: int) -> tuple[str, str]:
@@ -67,8 +70,8 @@ def main() -> None:
     for mod in ("bs4", "lxml.html", "parsel", "selectolax.parser"):
         try:
             avail[mod] = __import__(mod, fromlist=["*"])
-        except ImportError:
-            pass
+        except ImportError as exc:
+            logger.debug("Optional benchmark dependency %s not installed: %s", mod, exc)
     print("Detected comparators:", list(avail.keys()) or ["stdlib only"], "\n")
 
     print("=== 1. FULL PARSE + CSS SELECT ===")

@@ -18,6 +18,7 @@ from __future__ import annotations
 import base64
 import concurrent.futures
 import ctypes
+import logging
 import hashlib
 import http.server
 import json
@@ -32,6 +33,8 @@ from pathlib import Path
 from typing import Any, Dict, Iterator, Optional
 
 import pytest
+
+logger = logging.getLogger(__name__)
 
 
 def _find_shared_lib() -> Optional[Path]:
@@ -240,8 +243,8 @@ class _EchoHandler(http.server.BaseHTTPRequestHandler):
             try:
                 self.wfile.write(b"0\r\n\r\n")
                 self.wfile.flush()
-            except OSError:
-                pass
+            except OSError as exc:
+                logger.debug("FFI SSE stream close error: %s", exc)
             return
         if self.path.startswith("/cf-challenge"):
             body = b"<html><head><title>Just a moment...</title></head><body>cf_chl_opt</body></html>"
@@ -744,8 +747,8 @@ def _start_local_ws_echo() -> tuple[str, threading.Event, socket.socket]:
                     else:
                         frame += bytes([126]) + struct.pack("!H", len(data))
                     conn.sendall(frame + data)
-        except OSError:
-            pass
+        except OSError as exc:
+            logger.debug("FFI WS test server error: %s", exc)
         finally:
             conn.close()
 

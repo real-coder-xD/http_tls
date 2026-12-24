@@ -9,10 +9,13 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import logging
 import statistics
 import time
 import tracemalloc
 from typing import Awaitable, Callable, List, Optional, Tuple
+
+logger = logging.getLogger(__name__)
 
 
 def _run_sync(name: str, fn: Callable[[], int], n: int) -> Tuple[str, float, float, float]:
@@ -60,22 +63,22 @@ def main() -> None:
         import curl_cffi.requests as cffi
         with cffi.Session(impersonate="chrome") as s:
             sync_rows.append(_run_sync("curl_cffi", lambda: s.get(args.url).status_code, args.n))
-    except ImportError:
-        pass
+    except ImportError as exc:
+        logger.debug("curl_cffi not installed: %s", exc)
 
     try:
         import httpx
         with httpx.Client(http2=True) as s:
             sync_rows.append(_run_sync("httpx (no TLS spoof)", lambda: s.get(args.url).status_code, args.n))
-    except ImportError:
-        pass
+    except ImportError as exc:
+        logger.debug("httpx not installed: %s", exc)
 
     try:
         import requests
         with requests.Session() as s:
             sync_rows.append(_run_sync("requests (HTTP/1.1)", lambda: s.get(args.url).status_code, args.n))
-    except ImportError:
-        pass
+    except ImportError as exc:
+        logger.debug("requests not installed: %s", exc)
 
     print("=== SEQUENTIAL (SYNC) ===")
     print(f"{'Library':<28} {'Median (ms)':>12} {'Req/sec':>10} {'Peak PyMem (KB)':>16}")
@@ -98,8 +101,8 @@ def main() -> None:
             async with httpx.AsyncClient(http2=True) as s:
                 await s.get(args.url)
                 rows.append(await _run_async("httpx AsyncClient", lambda: _status(s.get(args.url)), args.concurrency))
-        except ImportError:
-            pass
+        except ImportError as exc:
+            logger.debug("httpx not installed: %s", exc)
 
         print("\n=== CONCURRENT (ASYNC) ===")
         print(f"{'Library':<28} {'Avg/req (ms)':>12} {'Req/sec':>10} {'Peak PyMem (KB)':>16}")

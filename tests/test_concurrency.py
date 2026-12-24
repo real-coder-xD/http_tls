@@ -13,6 +13,7 @@ import concurrent.futures
 import ctypes
 import hashlib
 import json
+import logging
 import multiprocessing
 import os
 import pickle
@@ -28,6 +29,8 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
 import pytest
+
+logger = logging.getLogger(__name__)
 
 import http_tls
 from http_tls import (
@@ -136,8 +139,8 @@ class _ConcurrencyHandler(BaseHTTPRequestHandler):
                 self.wfile.write(f"{len(second):x}\r\n".encode() + second + b"\r\n")
                 self.wfile.write(b"0\r\n\r\n")
                 self.wfile.flush()
-            except OSError:
-                pass
+            except OSError as exc:
+                logger.debug("Slow stream write closed: %s", exc)
         else:
             self._send_bytes(404, b"not found", [("Content-Type", "text/plain")])
 
@@ -220,25 +223,25 @@ class _SilentWSServer:
                     continue
                 except OSError:
                     break
-        except OSError:
-            pass
+        except OSError as exc:
+            logger.debug("Test WS server loop error: %s", exc)
         finally:
             try:
                 conn.close()
-            except OSError:
-                pass
+            except OSError as exc:
+                logger.debug("Test WS conn close error: %s", exc)
 
     def close(self) -> None:
         self._stop.set()
         try:
             self._sock.close()
-        except OSError:
-            pass
+        except OSError as exc:
+            logger.debug("Test WS listening socket close error: %s", exc)
         for c in self._clients:
             try:
                 c.close()
-            except OSError:
-                pass
+            except OSError as exc:
+                logger.debug("Test WS client socket close error: %s", exc)
         self._thread.join(timeout=1.0)
 
 
@@ -1216,8 +1219,8 @@ def test_websocket_close_during_connect_handoff_stress() -> None:
         def connect() -> _FakeRawWs:
             try:
                 barrier.wait(timeout=1.0)
-            except threading.BrokenBarrierError:
-                pass
+            except threading.BrokenBarrierError as exc:
+                logger.debug("WS connect barrier broken: %s", exc)
             raw = _FakeRawWs()
             created.append(raw)
             return raw
@@ -1234,8 +1237,8 @@ def test_websocket_close_during_connect_handoff_stress() -> None:
         def closer() -> None:
             try:
                 barrier.wait(timeout=1.0)
-            except threading.BrokenBarrierError:
-                pass
+            except threading.BrokenBarrierError as exc:
+                logger.debug("WS closer barrier broken: %s", exc)
             ws.close()
 
         t_rec = threading.Thread(target=ws._try_reconnect, args=(initial,), daemon=True)
