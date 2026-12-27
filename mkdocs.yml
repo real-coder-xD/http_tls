@@ -1,8 +1,9 @@
 site_name: http_tls
-site_description: Rust + Pure BoringSSL HTTP/1.1, HTTP/2 & UDP QUIC HTTP/3 Client & HTML5/XPath/JSON Extraction Engine for Python
-site_url: https://real-coder-xD.github.io/http_tls/
+site_description: Standalone Rust + Pure BoringSSL HTTP/1.1, HTTP/2 & UDP QUIC HTTP/3 Client & HTML5/XPath/JSON Extraction Engine for Python and C-ABI
+site_url: https://http-tls.readthedocs.io/en/latest/
 repo_url: https://github.com/real-coder-xD/http_tls
 repo_name: real-coder-xD/http_tls
+edit_uri: edit/main/docs/
 
 theme:
   name: material
@@ -21,26 +22,49 @@ theme:
         name: Switch to dark mode
   features:
     - navigation.tabs
+    - navigation.tabs.sticky
     - navigation.sections
+    - navigation.top
+    - navigation.footer
+    - toc.follow
     - content.code.copy
+    - content.code.annotate
+    - content.tabs.link
     - search.suggest
     - search.highlight
 
 nav:
   - Home: index.md
-  - Quick Start & Migration: quickstart.md
-  - Rust Extraction (CSS / XPath / JSON): extraction.md
-  - HTTP/3, Real ECH & DoH: http3-ech-doh.md
-  - Fingerprinting & Proxies: fingerprinting.md
-  - Anti-Bot & Solvers: anti-bot.md
-  - CLI Debugger: cli.md
-  - C-ABI Shared Library (DLL/.so/.dylib): c-abi.md
+  - Getting Started:
+      - Quick Start & Migration: quickstart.md
+      - CLI Debugger: cli.md
+  - Networking & Fingerprinting:
+      - TLS, HTTP/2, Headers & Proxies: fingerprinting.md
+      - HTTP/3, Real ECH & DoH: http3-ech-doh.md
+      - Concurrency, Streaming & WebSockets: concurrency.md
+      - Anti-Bot, Solvers & Tracing: anti-bot.md
+  - Rust Extraction:
+      - CSS3, XPath 1.0, JSON Path & Regex: extraction.md
+  - Reference:
+      - Python API Reference: api-reference.md
+      - C-ABI Shared Library (DLL/.so/.dylib): c-abi.md
+      - Architecture & FAQ: architecture.md
 
 markdown_extensions:
+  - admonition
+  - attr_list
+  - def_list
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.details
   - pymdownx.highlight:
       anchor_linenums: true
+      line_spans: __span
+      pygments_lang_class: true
+  - pymdownx.inlinehilite
+  - pymdownx.snippets
   - pymdownx.superfences
   - pymdownx.tabbed:
       alternate_style: true
-  - admonition
-  - tables

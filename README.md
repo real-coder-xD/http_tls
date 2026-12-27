@@ -9,6 +9,7 @@
 *Byte-exact browser fingerprints across HTTP/1.1, HTTP/2, and pure BoringSSL UDP QUIC HTTP/3 (**Real ECH `sni=encrypted` on both TCP H2 & UDP H3**, Post-Quantum `X25519MLKEM768`, **HTTP/3 over SOCKS5 UDP Associate**, **Session-Wide DoH**), a **100% Pure Rust HTML5 CSS3 / XPath 1.0 / JSON Path / DFA Regex extraction engine**, native Tokio async, and GIL-free parallel batching — a drop-in replacement for `requests`, `httpx`, and `curl_cffi` shipped as one self-contained ABI3 wheel with zero Python dependencies.*
 
 [![PyPI version](https://img.shields.io/pypi/v/http-tls?style=flat-square&color=blue)](https://pypi.org/project/http-tls/)
+[![Docs](https://img.shields.io/badge/docs-Read%20the%20Docs-2980b9.svg?style=flat-square)](https://http-tls.readthedocs.io/en/latest/)
 [![Python](https://img.shields.io/badge/python-3.8%20--%203.14-blue.svg?style=flat-square)](https://www.python.org/)
 [![Typing](https://img.shields.io/badge/typing-PEP%20561%20typed-007acc.svg?style=flat-square)](https://peps.python.org/pep-0561/)
 [![Rust](https://img.shields.io/badge/rust-PyO3%200.23%20%7C%20Tokio%20%7C%20BoringSSL-orange.svg?style=flat-square)](https://www.rust-lang.org/)
@@ -24,7 +25,7 @@
 
 </div>
 
-`http_tls` is a standalone **Rust + BoringSSL (`btls`) HTTP/1.1, HTTP/2 & UDP QUIC HTTP/3 client and HTML5/XPath/JSON extraction toolkit** that reproduces byte-exact **TLS (JA3, JA4, GREASE, ALPS, Real ECH, Post-Quantum `X25519MLKEM768`)**, **HTTP/2 (Akamai)**, and **UDP QUIC HTTP/3** browser fingerprints across 131+ Chrome, Safari, Firefox, Edge, Opera, OkHttp, and Tor profiles — and parses HTML/JSON/text directly inside Rust (`html5ever` CSS3, native XPath 1.0, `serde_json` JSON Path, linear-time DFA `regex`).
+`http_tls` is a standalone **Rust + BoringSSL (`btls`) HTTP/1.1, HTTP/2 & UDP QUIC HTTP/3 client and HTML5/XPath/JSON extraction toolkit** that reproduces byte-exact **TLS (JA3, JA4, GREASE, ALPS, `0xca34` Trust Anchor IDs, ML-DSA `0904/0905/0906`, Real ECH, Post-Quantum `X25519MLKEM768`)**, **HTTP/2 (Akamai)**, and **UDP QUIC HTTP/3** browser fingerprints across 143+ Chrome, Safari, Firefox, Edge, Opera, OkHttp, and Tor profiles — and parses HTML/JSON/text directly inside Rust (`html5ever` CSS3, native XPath 1.0, `serde_json` JSON Path, linear-time DFA `regex`).
 
 Shipped as **one self-contained Python ABI3 wheel** (zero Python dependencies, drop-in for `requests`, `httpx`, and `curl_cffi`) and as a **standalone C-ABI shared library** (`http_tls.dll` / `libhttp_tls.so` / `libhttp_tls.dylib`, zero Python runtime) for **C#, Go, Node.js, C/C++, and PHP**.
 
@@ -143,6 +144,7 @@ Measured directly using the standalone Rust BoringSSL engine (`engine="rust"`, z
 
 | Browser Preset | Negotiated Protocol | JA4 Fingerprint | Akamai HTTP/2 Fingerprint |
 | :--- | :--- | :--- | :--- |
+| `chrome_159` / `chrome_157` | HTTP/2 | `t13d1517h2_8daaf6152771_cb7bf5808d99` | `1:65536;2:0;4:6291456;6:262144\|15663105\|0\|m,a,s,p` |
 | `chrome_149` | HTTP/2 | `t13d1516h2_8daaf6152771_d8a2da3f94cd` | `1:65536;2:0;4:6291456;6:262144\|15663105\|0\|m,a,s,p` |
 | `edge_148` | HTTP/2 | `t13d1516h2_8daaf6152771_d8a2da3f94cd` | `1:65536;2:0;4:6291456;6:262144\|15663105\|0\|m,a,s,p` |
 | `safari_26_4` | HTTP/2 | `t13d2014h2_a09f3c656075_e42f34c56612` | `2:0;3:100;4:2097152;9:1\|10420225\|0\|m,s,a,p` |
@@ -755,10 +757,10 @@ with http_tls.Session(
 
 Every preset returned by `http_tls.supported_presets()` is a **verified native BoringSSL + HTTP/2 profile** with zero header extrapolation (auditable at runtime via `http_tls.is_verified_preset(name)`). The default preset is `chrome_149`:
 
-- `▸` **Google Chrome (`chrome_100` – `chrome_149`)**: Desktop Windows/Linux, macOS (`chrome_149_macos`), and Android (`chrome_131_android`).
+- `▸` **Google Chrome (`chrome_100` – `chrome_154`, `chrome_157` + dynamic `chrome_158`/`chrome_159`+)**: Desktop Windows/Linux, macOS (`chrome_157_macos`, `chrome_149_macos`), and Android (`chrome_131_android`). Chrome 152+/159 emits full `0xca34` Chromium Trust Anchor IDs (186 B), Post-Quantum ML-DSA (`0x0904/0x0905/0x0906`), and GREASE sigalgs.
 - `▸` **Microsoft Edge (`edge_101` – `edge_148`)**: `edge_148`, `edge_147`, `edge_146`, `edge_145`, `edge_142`, `edge_134`, `edge_131`, `edge_127`, `edge_122`, `edge_101`.
-- `▸` **Apple Safari (`safari_15_3` – `safari_26_4`)**: macOS (`safari_26_4`, `safari_26_3`, `safari_26_2`, `safari_26_1`, `safari_26`, `safari_18_5`, `safari_18`, `safari_17_6`), iOS (`safari_ios_26_2`, `safari_ios_26`, `safari_ios_18_1_1`), and iPadOS (`safari_ipad_26_2`, `safari_ipad_26`, `safari_ipad_18`).
-- `▸` **Mozilla Firefox (`firefox_109` – `firefox_151`)**: Desktop, private browsing (`firefox_private_136`, `firefox_private_135`), and Android (`firefox_android_135`).
+- `▸` **Apple Safari (`safari_15_3` – `safari_27_3`)**: macOS (`safari_27_3`, `safari_26_4`, `safari_26_3`, `safari_26_2`, `safari_26_1`, `safari_26`, `safari_18_5`, `safari_18`, `safari_17_6`), iOS (`safari_ios_26_2`, `safari_ios_26`, `safari_ios_18_1_1`), and iPadOS (`safari_ipad_26_2`, `safari_ipad_26`, `safari_ipad_18`).
+- `▸` **Mozilla Firefox (`firefox_109` – `firefox_162`)**: Desktop (`firefox_162`, `firefox_155`, `firefox_154`, `firefox_152`, `firefox_151`..`109`), private browsing (`firefox_private_136`, `firefox_private_135`), and Android (`firefox_android_135`).
 - `▸` **Opera (`opera_116` – `opera_131`)**: `opera_131`, `opera_130`, `opera_128`, `opera_124`, `opera_120`, `opera_116`.
 - `▸` **OkHttp (Android)**: `okhttp_5`, `okhttp_4_12`, `okhttp_4_10`, `okhttp_4_9`, `okhttp_3_14`, `okhttp_3_11`, `okhttp_3_9`.
 - `▸` **Tor & Automatic Rotation**: `tor_14_5`, `random`, and `weighted_random` (market-share weighted browser + OS selection).
@@ -769,7 +771,7 @@ Every preset returned by `http_tls.supported_presets()` is a **verified native B
 
 Need `http_tls` outside Python? Download pre-built binaries from [GitHub Releases](https://github.com/real-coder-xD/http_tls/releases) or build the standalone C-ABI shared library (**`http_tls.dll`** / **`libhttp_tls.so`** / **`libhttp_tls.dylib`**) with **zero Python dependency** (`python3.dll` is never linked) and C header [`include/http_tls.h`](include/http_tls.h).
 
-- **Full BoringSSL core included:** 131+ presets, HTTP/1.1, HTTP/2, UDP QUIC HTTP/3, Real ECH (`sni=encrypted`) on both TCP H2 & UDP H3, DoH, SOCKS5 UDP, JA3 / Akamai H2, Cookie Jar, incremental H1/H2/H3 streaming, full-duplex TLS-impersonated WebSockets, concurrent Rust Tokio `http_tls_gather`, WAF `challenge` classifier, and Pure Rust `http_tls_extract` (CSS3, XPath 1.0, JSONPath, Regex, `between`).
+- **Full BoringSSL core included:** 143+ presets, HTTP/1.1, HTTP/2, UDP QUIC HTTP/3, Real ECH (`sni=encrypted`) on both TCP H2 & UDP H3, DoH, SOCKS5 UDP, JA3 / Akamai H2, Cookie Jar, incremental H1/H2/H3 streaming, full-duplex TLS-impersonated WebSockets, concurrent Rust Tokio `http_tls_gather`, WAF `challenge` classifier, and Pure Rust `http_tls_extract` (CSS3, XPath 1.0, JSONPath, Regex, `between`).
 - **Simple UTF-8 JSON C-ABI (19 thread-safe functions):** `http_tls_create_session`, `http_tls_request`, `http_tls_gather`, `http_tls_stream_open`/`read`/`close`, `http_tls_ws_connect`/`send`/`recv`/`close`, `http_tls_get_cookies`, `http_tls_set_cookies`, `http_tls_set_impersonate`, `http_tls_destroy_session`, `http_tls_destroy_all_sessions`, `http_tls_extract`, `http_tls_presets`, `http_tls_version`, `http_tls_free_string`.
 
 ```csharp

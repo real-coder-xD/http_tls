@@ -40,8 +40,8 @@ Header file: [`include/http_tls.h`](https://github.com/real-coder-xD/http_tls/bl
 
 | Group | Function | Input | Output |
 | :--- | :--- | :--- | :--- |
-| **Meta** | `http_tls_version()` | `void` | `{"ok": true, "version": "...", "presets_count": 131, "features": [...]}` |
-| | `http_tls_presets()` | `void` | `{"ok": true, "count": 131, "presets": ["chrome_149", ...]}` |
+| **Meta** | `http_tls_version()` | `void` | `{"ok": true, "version": "...", "presets_count": 143, "features": [...]}` |
+| | `http_tls_presets()` | `void` | `{"ok": true, "count": 143, "presets": ["chrome_157", "chrome_149", ...]}` |
 | **Sessions** | `http_tls_create_session(cfg_json)` | `NULL`, `"{}"`, or session config JSON | `{"ok": true, "session_id": "s-...", "impersonate": "chrome_149"}` |
 | | `http_tls_set_impersonate(json)` | `{"session_id": "...", "impersonate": "firefox_151"}` | `{"ok": true, "session_id": "...", "impersonate": "firefox_151"}` |
 | | `http_tls_destroy_session(id_or_json)` | `"s-..."` or `{"session_id": "s-..."}` | `{"ok": true, "session_id": "...", "destroyed": true}` |
@@ -91,6 +91,11 @@ All fields are optional; defaults use `impersonate: "chrome_149"` and `timeout: 
   "doh": true,
   "doh_url": "https://cloudflare-dns.com/dns-query",
   "ja3": "771,4865-4866-4867-49195-49199,0-23-65281,4588-29-23-24,0",
+  "tls_options": {
+    "grease_sigalgs_enabled": true,
+    "tls13_cipher_list": "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256",
+    "trust_anchors": "0582df130201..."
+  },
   "akamai_h2": "1:65536;2:0;4:6291456;6:262144|15663105|0|m,a,s,p",
   "quic_options": {
     "receive_window": 15728640,
@@ -137,6 +142,7 @@ You may pass `"session_id"` (reuses cookies, H2/H3 pools, ECH & TLS 1.3 ticket c
 
 - `"fetch_mode"` (optional): `"navigate"` (default document navigation headers) or `"xhr"` / `"cors"` / `"fetch"` / `"api"` / `"same-origin"` / `"no-cors"` (strips `upgrade-insecure-requests` & `sec-fetch-user`, sets default `accept: */*` and `priority: u=1, i`). Passing `"sec-fetch-mode": "cors"` or `"sec-fetch-dest": "empty"` in `"headers"` activates the same cleanup automatically.
 - Setting any header value to `null` inside `"headers"` removes that preset/session default header completely from the wire while preserving `header_order` for remaining headers.
+- Extended Client Hints (`sec-ch-*` such as `sec-ch-ua-full-version-list`, `sec-ch-ua-platform-version`, `sec-ch-ua-model`, `sec-ch-prefers-color-scheme`) are automatically grouped right after the preset's `sec-ch-ua*` headers (before `user-agent`, `sec-fetch-*`, `accept-encoding`, `accept-language`, and `priority`) when `header_order` is omitted.
 
 **Body modes** (pick one):
 - `"json"`: JSON object/array/primitive or raw JSON string (automatically sets `Content-Type: application/json` unless you provide a custom `Content-Type` header).

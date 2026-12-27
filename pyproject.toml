@@ -81,7 +81,7 @@ docs = ["mkdocs-material>=9.5"]
 [project.urls]
 Homepage = "https://github.com/real-coder-xD/http_tls"
 Repository = "https://github.com/real-coder-xD/http_tls"
-Documentation = "https://github.com/real-coder-xD/http_tls#readme"
+Documentation = "https://http-tls.readthedocs.io/en/latest/"
 Changelog = "https://github.com/real-coder-xD/http_tls/blob/main/CHANGELOG.md"
 Issues = "https://github.com/real-coder-xD/http_tls/issues"
 
